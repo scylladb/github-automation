@@ -85,6 +85,9 @@ on:
       anthropic_auth_token:
         description: 'LLM gateway token for the AI conflict resolver'
         required: false
+      claude_code_oauth_token:
+        description: 'Claude Code OAuth token (claude setup-token) for the AI conflict resolver; used instead of the LLM gateway when set'
+        required: false
 
 env:
   DEFAULT_BRANCH: 'master'
@@ -432,6 +435,7 @@ jobs:
           DOCKERHUB_TOKEN: ${{ secrets.dockerhub_token }}
           ANTHROPIC_BASE_URL: ${{ secrets.anthropic_base_url }}
           ANTHROPIC_AUTH_TOKEN: ${{ secrets.anthropic_auth_token }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.claude_code_oauth_token }}
         run: |
           # Retry wrapper for gh CLI commands to handle transient GitHub API failures
           gh_retry() {
@@ -487,8 +491,14 @@ jobs:
             echo "::warning::DOCKERHUB_USERNAME/DOCKERHUB_TOKEN not set, skipping AI conflict resolution."
             exit 0
           fi
-          if [ -z "$ANTHROPIC_BASE_URL" ] || [ -z "$ANTHROPIC_AUTH_TOKEN" ]; then
-            echo "::warning::ANTHROPIC_BASE_URL/ANTHROPIC_AUTH_TOKEN not set, skipping AI conflict resolution."
+          # Claude auth: the OAuth token when set, otherwise the LLM gateway. The gateway
+          # variables take precedence over the OAuth token in Claude Code, so pass only one.
+          if [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ]; then
+            LLM_ENV=(-e CLAUDE_CODE_OAUTH_TOKEN)
+          elif [ -n "$ANTHROPIC_BASE_URL" ] && [ -n "$ANTHROPIC_AUTH_TOKEN" ]; then
+            LLM_ENV=(-e ANTHROPIC_BASE_URL -e ANTHROPIC_AUTH_TOKEN -e "ANTHROPIC_CUSTOM_HEADERS=x-anyray-provider: anthropic")
+          else
+            echo "::warning::Neither CLAUDE_CODE_OAUTH_TOKEN nor ANTHROPIC_BASE_URL/ANTHROPIC_AUTH_TOKEN is set, skipping AI conflict resolution."
             exit 0
           fi
           echo "$DOCKERHUB_TOKEN" | podman login docker.io -u "$DOCKERHUB_USERNAME" --password-stdin
@@ -555,9 +565,7 @@ jobs:
               -v "${{ github.workspace }}/repo":/workspace \
               -w /workspace \
               -e GH_TOKEN="${GH_TOKEN}" \
-              -e ANTHROPIC_BASE_URL \
-              -e ANTHROPIC_AUTH_TOKEN \
-              -e "ANTHROPIC_CUSTOM_HEADERS=x-anyray-provider: anthropic" \
+              "${LLM_ENV[@]}" \
               -e GIT_CONFIG_COUNT=1 \
               -e GIT_CONFIG_KEY_0=safe.directory \
               -e GIT_CONFIG_VALUE_0=/workspace \
