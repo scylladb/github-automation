@@ -943,8 +943,12 @@ def _run_manage_unlabeled_gh_event() -> None:
         sys.exit(1)
 
     if not removed_label:
-        print("Error: REMOVED_LABEL env var is not set or empty.")
-        sys.exit(1)
+        # Deleting a label from the repo strips it from every PR that has it,
+        # and those "unlabeled" events carry no label name. There is nothing
+        # to sync, so skip instead of failing the check on every such PR.
+        print("SKIPPED: REMOVED_LABEL is empty (the label was most likely "
+              "deleted from the repository). No Jira sync will be performed.")
+        return
 
     if not owner_repo:
         print("Error: OWNER_REPO env var is not set or empty.")
