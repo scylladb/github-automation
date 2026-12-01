@@ -12,6 +12,7 @@ Contains:
       remove_label_from_jira_issue
       extract_jira_issue_details
       get_pr_requested_reviewers
+      get_pr_people
       apply_jira_labels_to_pr
       jira_status_transition
       add_comment_to_jira
@@ -1107,6 +1108,29 @@ def get_pr_requested_reviewers(
     return [r for r in users + teams if r]
 
 
+def get_pr_people(
+    owner_repo: str, pr_number: int, gh_token: str, pr: object = _PR_NOT_READ,
+) -> tuple[str, list[str]]:
+    """Return the PR's author login and its assignees' logins (PM-366).
+
+    Used to name them in the comments the sync adds to Jira. Returns ("", [])
+    when the PR cannot be read: the comment is then written without them,
+    so a GitHub hiccup never blocks it.
+    *pr* is the PR as read by fetch_pr; by default it is read here.
+    """
+    if pr is _PR_NOT_READ:
+        pr = _fetch_pr(owner_repo, pr_number, gh_token)
+    if not isinstance(pr, dict):
+        print(f"Could not read the author and assignees of PR #{pr_number}; "
+              "the Jira comment will not name them.")
+        return "", []
+    user = pr.get("user")
+    author = user.get("login") if isinstance(user, dict) else None
+    assignees = [a.get("login") for a in pr.get("assignees") or [] if isinstance(a, dict)]
+    return (author if isinstance(author, str) else "",
+            [a for a in assignees if isinstance(a, str) and a])
+
+
 def _compute_labels(labels_csv: str, details_csv: str, new_priority_label: str) -> list[str]:
     """Compute the final list of labels to apply to a PR.
 
@@ -1575,11 +1599,48 @@ def jira_status_transition(
 # ---------------------------------------------------------------------------
 
 
-def _build_adf_comment(comment: str, link_text: str, link_url: str) -> dict:
+def _github_user_url(login: str) -> str:
+    """Return the GitHub page of *login*; an app's bot account lives under /apps/."""
+    if login.endswith("[bot]"):
+        return f"https://github.com/apps/{login.removesuffix('[bot]')}"
+    return f"https://github.com/{login}"
+
+
+def _adf_people(author: str, assignees: list[str] | tuple[str, ...]) -> list[dict]:
+    """ADF text nodes ". Author: @a. Assignees: @b, @c." naming a PR's people (PM-366).
+
+    Each login links to its GitHub page. A missing author or an empty assignee
+    list leaves its part out; with neither, no nodes are returned. Repeated
+    assignees are listed once.
+    """
+    def user(login: str) -> dict:
+        return {"type": "text", "text": f"@{login}",
+                "marks": [{"type": "link", "attrs": {"href": _github_user_url(login)}}]}
+
+    nodes: list[dict] = []
+    if author:
+        nodes += [{"type": "text", "text": ". Author: "}, user(author)]
+    names = [a for a in dict.fromkeys(assignees) if a]
+    if names:
+        nodes.append({"type": "text", "text": ". Assignees: " if len(names) > 1 else ". Assignee: "})
+        for i, login in enumerate(names):
+            if i:
+                nodes.append({"type": "text", "text": ", "})
+            nodes.append(user(login))
+    if nodes:
+        nodes.append({"type": "text", "text": "."})
+    return nodes
+
+
+def _build_adf_comment(
+    comment: str, link_text: str, link_url: str,
+    author: str = "", assignees: list[str] | tuple[str, ...] = (),
+) -> dict:
     """Build an Atlassian Document Format (ADF) comment payload.
 
     If *link_text* and *link_url* are provided the comment text is followed
     by a clickable link.  Otherwise the comment is rendered as plain text.
+    *author* and *assignees* (GitHub logins) are named after it (PM-366).
     """
     if link_text and link_url:
         content = [
@@ -1594,6 +1655,11 @@ def _build_adf_comment(comment: str, link_text: str, link_url: str) -> dict:
         ]
     else:
         content = [{"type": "text", "text": comment}]
+    people = _adf_people(author, assignees)
+    if people and not (link_text and link_url):
+        # The text alone ends with the space or ": " that preceded the link.
+        content = [{"type": "text", "text": comment.rstrip(" :")}]
+    content += people
 
     return {
         "body": {
@@ -1612,6 +1678,8 @@ def add_comment_to_jira(
     jira_auth: str,
     link_text: str = "",
     link_url: str = "",
+    author: str = "",
+    assignees: list[str] | tuple[str, ...] = (),
 ) -> None:
     """Add a comment to one or more Jira issues.
 
@@ -1629,6 +1697,10 @@ def add_comment_to_jira(
         Display text for a clickable link appended to the comment.
     link_url : str, optional
         URL for the clickable link.
+    author : str, optional
+        GitHub login of the PR's author, named after the link (PM-366).
+    assignees : list of str, optional
+        GitHub logins of the PR's assignees, named after the author (PM-366).
     """
     print(f"jira_keys_json={jira_keys_json}")
 
@@ -1645,7 +1717,7 @@ def add_comment_to_jira(
         print("Comment text is empty; nothing to do.")
         return
 
-    payload = _build_adf_comment(comment, link_text, link_url)
+    payload = _build_adf_comment(comment, link_text, link_url, author, assignees)
 
     print(f"Adding comment to {len(keys)} issue(s)")
     print(f"Comment: {comment}")
@@ -1653,6 +1725,10 @@ def add_comment_to_jira(
         print(f"Link text: {link_text}")
     if link_url:
         print(f"Link URL: {link_url}")
+    if author:
+        print(f"Author: {author}")
+    if assignees:
+        print(f"Assignees: {', '.join(assignees)}")
 
     ok = 0
     skipped = 0
