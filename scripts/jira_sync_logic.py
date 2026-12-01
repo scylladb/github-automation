@@ -24,6 +24,7 @@ from jira_sync_modules import (
     add_label_to_jira_issue,
     extract_jira_issue_details,
     get_pr_requested_reviewers,
+    get_pr_people,
     apply_jira_labels_to_pr,
     jira_status_transition,
     add_comment_to_jira,
@@ -78,7 +79,8 @@ def manage_labeled_gh_event(
       4.  extract_jira_issue_details
       5.  apply_jira_labels_to_pr
       6.  if label starts with promoted-to-:
-            a. add comment  b. transition to Merged (falls back to Done
+            a. add comment, naming the PR's author and assignees (PM-366)
+            b. transition to Merged (falls back to Done
                for issues whose workflow has no "Merged" -- PM-359);
                promoted-to-master in scylladb/scylladb goes to Done (PM-365)
     """
@@ -194,12 +196,15 @@ def manage_labeled_gh_event(
     print("=" * 60)
     if triggering_label.startswith(_PROMOTED_LABEL_PREFIX):
         pr_url = f"https://github.com/{owner_repo}/pull/{pr_number}"
+        author, assignees = get_pr_people(owner_repo, pr_number, gh_token)
         add_comment_to_jira(
             jira_keys_json,
             f"Closed via {triggering_label} label on PR ",
             jira_auth,
             link_text=pr_title,
             link_url=pr_url,
+            author=author,
+            assignees=assignees,
         )
 
         target_name, target_id = merged_transition_target(
@@ -457,7 +462,8 @@ def manage_closed_gh_event(
       1.  extract_jira_keys
       2.  extract_jira_issue_details
       3.  apply_jira_labels_to_pr
-      4.  add_comment_to_jira (merged: "Closed via PR merge"; not merged: "PR closed without merge")
+      4.  add_comment_to_jira (merged: "Closed via PR merge"; not merged: "PR closed without merge"),
+          naming the PR's author and assignees (PM-366)
       5.  if merged: jira_status_transition -> "Merged" (transition id 7),
           falling back to "Done" for issues whose workflow has no "Merged" (PM-359).
           A PR merged into master in scylladb/scylladb goes to "Done" (PM-365).
@@ -531,22 +537,16 @@ def manage_closed_gh_event(
     else:
         commentable_keys_json = json.dumps(commentable_keys)
         pr_url = f"https://github.com/{owner_repo}/pull/{pr_number}"
-        if pr_merged:
-            add_comment_to_jira(
-                commentable_keys_json,
-                "Closed via PR merge ",
-                jira_auth,
-                link_text=pr_title,
-                link_url=pr_url,
-            )
-        else:
-            add_comment_to_jira(
-                commentable_keys_json,
-                "PR closed without merge ",
-                jira_auth,
-                link_text=pr_title,
-                link_url=pr_url,
-            )
+        author, assignees = get_pr_people(owner_repo, pr_number, gh_token)
+        add_comment_to_jira(
+            commentable_keys_json,
+            "Closed via PR merge " if pr_merged else "PR closed without merge ",
+            jira_auth,
+            link_text=pr_title,
+            link_url=pr_url,
+            author=author,
+            assignees=assignees,
+        )
 
     # --- Step 5: transition to Merged, or Done for scylladb master (merged PRs only) ---
     # The target is resolved only when something can move: resolving it may
@@ -645,7 +645,8 @@ def manage_opened_gh_event(
       4.  jira_status_transition -> "In Progress" (id 111), or "In Review"
           (id 121) when a non-draft PR is opened with reviewers already
           requested (RELENG-808, see step 4)
-      5.  add_comment_to_jira ("A new linked PR was created: <PR link>")
+      5.  add_comment_to_jira ("A new linked PR was created: <PR link>",
+          followed by the PR's author and assignees, PM-366)
     """
     caller_action = os.environ.get("CALLER_ACTION", "")
     print("=" * 60)
@@ -757,12 +758,16 @@ def manage_opened_gh_event(
         print(" Step 5 / add_comment_to_jira (new PR created)")
         print("=" * 60)
         pr_url = f"https://github.com/{owner_repo}/pull/{pr_number}"
+        # The PR read in step 4 also names its author and assignees (PM-366).
+        author, assignees = get_pr_people(owner_repo, pr_number, gh_token, pr=pr)
         add_comment_to_jira(
             jira_keys_json,
             "A new linked PR was created: ",
             jira_auth,
             link_text=pr_title,
             link_url=pr_url,
+            author=author,
+            assignees=assignees,
         )
     else:
         print(f"\n Skipping Step 5 (add PR-created comment): caller_action={caller_action!r}, not 'opened'")
