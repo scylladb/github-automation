@@ -38,6 +38,7 @@ from jira_sync_modules import (
     extract_jira_issue_details,
     get_issue_status_category,
     get_jira_account_id,
+    get_pr_people,
     get_sync_failures,
     jira_status_transition,
     record_sync_failure,
@@ -253,12 +254,17 @@ def reconcile_pr(
     # before the transition would add a new comment on every retry.
     closed = jira_status_transition(details_csv, target_name, target_id, jira_auth)
     if closed:
+        # The search result carries the PR's author and assignees, like the
+        # PR itself, so naming them costs no request (PM-366).
+        author, assignees = get_pr_people(owner_repo, pr_number, gh_token, pr=pr)
         add_comment_to_jira(
             json.dumps(closed),
             "Closed via PR merge (reconciled: the PR sync had not closed this issue) ",
             jira_auth,
             link_text=pr_title,
             link_url=pr_url,
+            author=author,
+            assignees=assignees,
         )
     return closed
 
