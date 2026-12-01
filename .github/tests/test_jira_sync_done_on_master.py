@@ -104,7 +104,7 @@ def base_ref_api(monkeypatch):
 
     Set ``base_ref_api.answer`` to the base branch the API returns ("" = failure).
     """
-    def fake_get_pr_base_ref(owner_repo, pr_number, gh_token):
+    def fake_get_pr_base_ref(owner_repo, pr_number, gh_token, pr=None):
         """Record the lookup and return the configured base branch."""
         fake_get_pr_base_ref.lookups.append((owner_repo, pr_number, gh_token))
         return fake_get_pr_base_ref.answer
@@ -163,6 +163,8 @@ def sync_steps(monkeypatch, base_ref_api):
     monkeypatch.setattr(jsl, "apply_jira_labels_to_pr", lambda *a, **k: None)
     monkeypatch.setattr(jsl, "add_comment_to_jira",
                         lambda keys, text, auth, **k: calls["comments"].append(text))
+    monkeypatch.setattr(jsl, "get_pr_people", lambda *a, **k: ("", []))
+    monkeypatch.setattr(jsl, "fetch_pr", lambda *a, **k: None)
     monkeypatch.setattr(jsl, "jira_status_transition",
                         lambda csv_, name, tid, auth: calls["transitions"].append((name, tid)))
     return calls
@@ -375,6 +377,8 @@ def jira_posts(monkeypatch):
     monkeypatch.setattr(jsl, "add_pr_weblink_to_jira", lambda *a, **k: None)
     monkeypatch.setattr(jsl, "apply_jira_labels_to_pr", lambda *a, **k: None)
     monkeypatch.setattr(jsl, "add_comment_to_jira", lambda *a, **k: None)
+    monkeypatch.setattr(jsl, "get_pr_people", lambda *a, **k: ("", []))
+    monkeypatch.setattr(jsl, "fetch_pr", lambda *a, **k: None)
     monkeypatch.setattr(jsm, "_jira_put", lambda *a: (204, ""))
     monkeypatch.setattr(jsm, "_post_transition",
                         lambda key, tid, auth: posts.append((key, tid)) or (204, ""))
