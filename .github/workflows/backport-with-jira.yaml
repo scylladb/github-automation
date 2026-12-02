@@ -347,7 +347,7 @@ jobs:
           CONFLICTED_COUNT=0
           for author in "--author=scylladbbot" ${APP_SLUG:+"--app=${APP_SLUG}"}; do
             n=$(gh pr list --repo "${{ github.repository }}" \
-              "$author" --label conflicts --draft --json number,headRepositoryOwner \
+              "$author" --label conflicts --draft --limit 1000 --json number,headRepositoryOwner \
               --jq "$COUNT_JQ" 2>/dev/null || echo "0")
             CONFLICTED_COUNT=$((CONFLICTED_COUNT + n))
           done
@@ -390,6 +390,14 @@ jobs:
     permissions:
       pull-requests: write
       issues: write
+    # One resolver at a time per repo: concurrent runs each pick up the same
+    # conflicted PRs, race on the push and post duplicate AI comments (the
+    # dedup check only sees a comment once the earlier run has finished).
+    # Queue rather than cancel; a queued run then skips the PRs already resolved.
+    concurrency:
+      group: resolve-conflicts-${{ github.repository }}
+      cancel-in-progress: false
+      queue: max
     env:
       HAS_APP: ${{ secrets.app_client_id != '' && secrets.app_private_key != '' }}
     steps:
@@ -436,6 +444,9 @@ jobs:
           ANTHROPIC_BASE_URL: ${{ secrets.anthropic_base_url }}
           ANTHROPIC_AUTH_TOKEN: ${{ secrets.anthropic_auth_token }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.claude_code_oauth_token }}
+          EVENT_TYPE: ${{ inputs.event_type }}
+          LABEL_NAME: ${{ inputs.label_name }}
+          TRIGGER_PR: ${{ inputs.pull_request_number }}
         run: |
           # Retry wrapper for gh CLI commands to handle transient GitHub API failures
           gh_retry() {
@@ -473,13 +484,19 @@ jobs:
           CONFLICTED_PRS=""
           for author in "--author=scylladbbot" ${APP_SLUG:+"--app=${APP_SLUG}"}; do
             PRS=$(gh_retry pr list --repo "${{ github.repository }}" \
-              "$author" --label conflicts --draft --json number,headRefName,baseRefName,headRepositoryOwner \
+              "$author" --label conflicts --draft --limit 1000 --json number,headRefName,baseRefName,headRepositoryOwner \
               --jq '.[] | "\(.number) \(.headRefName) \(.baseRefName) \(.headRepositoryOwner.login)"') || {
               echo "::warning::Failed to list conflicted PRs due to GitHub API issues, skipping."
               exit 0
             }
             CONFLICTED_PRS=$(printf '%s\n%s\n' "$CONFLICTED_PRS" "$PRS" | sed '/^$/d')
           done
+
+          # A 'conflicts' label event is about one PR: resolve only that one, and leave
+          # the others to the runs their own labels started.
+          if [ "$EVENT_TYPE" = "labeled" ] && [ "$LABEL_NAME" = "conflicts" ]; then
+            CONFLICTED_PRS=$(awk -v pr="$TRIGGER_PR" '$1 == pr' <<< "$CONFLICTED_PRS")
+          fi
 
           if [ -z "$CONFLICTED_PRS" ]; then
             echo "No conflicted backport PRs found, skipping."
