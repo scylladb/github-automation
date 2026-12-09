@@ -296,7 +296,7 @@ class TestFetchPr:
         assert jsm.enforce_backport_fixes_reference(
             "title", "no reference", 7, "backport/2025.4", "scylladb/scylladb", "tok", "u:p",
         ) is True
-        assert posted == [jsm.REQUIRED_FIXES_COMMENT]
+        assert posted == [jsm.required_fixes_comment("scylladb/scylladb")]
 
 
 class _Resp:

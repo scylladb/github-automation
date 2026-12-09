@@ -161,6 +161,24 @@ REQUIRED_FIXES_COMMENT = (
     "please update PR body with a valid ref to an issue and add the backport label again."
 )
 
+
+def required_fixes_comment(owner_repo: str) -> str:
+    """The enforcement comment: REQUIRED_FIXES_COMMENT plus which references count.
+
+    REQUIRED_FIXES_COMMENT stays verbatim at the top: it is also the marker
+    _enforcement_comment_present looks for, so earlier comments still match.
+    The hint says what is accepted, so a reference to an issue in another
+    repository is not silently rejected.
+    """
+    return (
+        f"{REQUIRED_FIXES_COMMENT}\n\n"
+        f"The reference must point to an issue in `{owner_repo}` or to a Jira issue, for example "
+        f"`Fixes #123`, `Fixes {owner_repo}#123`, "
+        f"`Fixes https://github.com/{owner_repo}/issues/123` or `Fixes SCYLLADB-123`. "
+        f"Issues in other repositories are not accepted."
+    )
+
+
 # Repositories where a backport label requires a valid 'Fixes:' reference in the
 # PR body (RELENG-175 / RELENG-81). Everywhere else a PR can still be backported
 # without one, so the enforcement is a no-op there.
@@ -2111,7 +2129,8 @@ def enforce_backport_fixes_reference(
         pr = {}
 
     mentions = _build_pr_mentions(pr)
-    comment = f"{mentions}\n\n{REQUIRED_FIXES_COMMENT}" if mentions else REQUIRED_FIXES_COMMENT
+    message = required_fixes_comment(owner_repo)
+    comment = f"{mentions}\n\n{message}" if mentions else message
 
     if _enforcement_comment_present(owner_repo, pr_number, gh_token):
         print(f"Enforcement comment already present on PR #{pr_number}; not commenting again.")

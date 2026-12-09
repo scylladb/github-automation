@@ -224,6 +224,8 @@ def test_missing_reference_comments_and_removes_labels(monkeypatch):
     assert "@alice" in comments[0]
     assert "@bob" in comments[0]
     assert jsm.REQUIRED_FIXES_COMMENT in comments[0]
+    assert "Issues in other repositories are not accepted." in comments[0]
+    assert "`Fixes scylladb/scylladb#123`" in comments[0]
 
     # Both backport labels removed (URL-encoded); the P1 label is left alone.
     deleted = rec.deleted_labels()
