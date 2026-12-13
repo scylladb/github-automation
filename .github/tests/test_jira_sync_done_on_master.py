@@ -415,7 +415,7 @@ RECONCILE_PR = {
     "title": "PR title",
     "body": "Fixes: SCYLLADB-1",
     "html_url": "https://github.com/scylladb/scylladb/pull/7",
-    "pull_request": {"merged_at": "2026-11-01T10:00:00Z"},
+    "merged_at": "2026-11-01T10:00:00Z",
 }
 
 
@@ -424,8 +424,8 @@ def reconcile(monkeypatch, base_ref_api):
     """Mock the lookups of reconcile_pr: SCYLLADB-1 was missed by the sync.
 
     Returns a runner taking (repo, base_ref, status, dry_run, real_transition,
-    edited); it records the base-branch lookups, the transitions and the
-    POSTed ids.
+    edited); the PR carries *base_ref* like a listed PR does. It records the
+    base-branch lookups, the transitions and the POSTed ids.
     """
     seen = {"lookups": base_ref_api.lookups, "transitions": [], "posts": []}
     monkeypatch.setattr(rmp, "extract_closed_pr_jira_keys", lambda *a: ["SCYLLADB-1"])
@@ -449,7 +449,8 @@ def reconcile(monkeypatch, base_ref_api):
                 return [row[0] for row in jsm._plan_transitions(csv_text, name)[0]]
 
             monkeypatch.setattr(rmp, "jira_status_transition", fake_transition)
-        return rmp.reconcile_pr(repo, RECONCILE_PR, "gh", "u:t", dry_run)
+        pr = {**RECONCILE_PR, "base": {"ref": base_ref}}
+        return rmp.reconcile_pr(repo, pr, "gh", "u:t", dry_run)
 
     run.seen = seen
     return run
@@ -459,12 +460,14 @@ class TestReconcile:
     def test_scylladb_master_merge_goes_to_done(self, reconcile):
         assert reconcile(SCYLLADB, "master") == ["SCYLLADB-1"]
         assert reconcile.seen["transitions"] == [DONE]
-        assert reconcile.seen["lookups"] == [(SCYLLADB, 7, "gh")]
+        # The listed PR carries its base branch: no API read.
+        assert reconcile.seen["lookups"] == []
         assert jsm.get_sync_failures() == []
 
     def test_scylladb_backport_goes_to_merged(self, reconcile):
         assert reconcile(SCYLLADB, "branch-2026.4") == ["SCYLLADB-1"]
         assert reconcile.seen["transitions"] == [MERGED]
+        assert reconcile.seen["lookups"] == []
 
     @pytest.mark.parametrize("repo", ["scylladb/staging", "scylladb/scylla-cluster-tests"])
     def test_other_repos_go_to_merged_without_an_api_call(self, reconcile, repo):
@@ -476,6 +479,8 @@ class TestReconcile:
         # Same policy as the closed handler (resolve_merged_target).
         assert reconcile(SCYLLADB, "") == ["SCYLLADB-1"]
         assert reconcile.seen["transitions"] == [MERGED]
+        # No base branch on the listed PR: it is read from the API.
+        assert reconcile.seen["lookups"] == [(SCYLLADB, 7, "gh")]
         assert "linked issues will move to 'Merged'" in capsys.readouterr().out
         assert jsm.get_sync_failures() == []
 
