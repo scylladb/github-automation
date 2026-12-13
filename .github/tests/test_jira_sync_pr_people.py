@@ -330,14 +330,14 @@ class TestLabeledHandler:
 
 
 # ---------------------------------------------------------------------------
-# reconcile_merged_prs: the search result already carries the people
+# reconcile_merged_prs: the listed PR already carries the people
 # ---------------------------------------------------------------------------
 
 class TestReconcile:
-    def test_names_the_people_from_the_search_result(self, monkeypatch):
+    def test_names_the_people_from_the_listed_pr(self, monkeypatch):
         pr = {"number": 7, "title": "Title", "body": "Fixes: SCT-1",
               "html_url": "https://github.com/o/r/pull/7",
-              "pull_request": {"merged_at": "2026-11-01T10:00:00Z"},
+              "merged_at": "2026-11-01T10:00:00Z",
               "user": {"login": "alice"}, "assignees": [{"login": "bob"}]}
         comments = []
         monkeypatch.setattr(rmp, "extract_closed_pr_jira_keys", lambda *a, **k: ["SCT-1"])

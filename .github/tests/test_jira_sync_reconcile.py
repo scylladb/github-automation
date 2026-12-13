@@ -8,6 +8,7 @@ Unit tests for RELENG-1033 in the PR-events Jira sync:
 Network is fully mocked.
 """
 
+import http.client
 import importlib
 import json
 import os
@@ -233,7 +234,7 @@ PR = {
     "title": "fix(sct): something",
     "body": "Fixes: SCT-1186",
     "html_url": "https://github.com/scylladb/scylla-cluster-tests/pull/16391",
-    "pull_request": {"merged_at": "2026-10-07T15:04:00Z"},
+    "merged_at": "2026-10-07T15:04:00Z",
 }
 
 
@@ -383,7 +384,7 @@ class TestReconcilePr:
 
     def test_bad_merge_time_is_a_failure(self, monkeypatch):
         jira = _Jira(monkeypatch, ["SCT-1186"], {"SCT-1186": "In Progress"})
-        pr = dict(PR, pull_request={"merged_at": None})
+        pr = dict(PR, merged_at=None)
         assert rmp.reconcile_pr("scylladb/scylla-cluster-tests", pr, "gh", "u:t", False) == []
         assert jira.comments == []
         assert len(jsm.get_sync_failures()) == 1
@@ -421,53 +422,127 @@ class TestEditedAfter:
         assert rmp._edited_after("scylladb/scylla-cluster-tests", 16391, MERGED_AT, "gh") is None
 
 
-class TestSearchMergedPrs:
+def _closed_pr(number, updated_at, merged_at=None):
+    return {"number": number, "updated_at": updated_at, "merged_at": merged_at}
+
+
+class TestListMergedPrs:
     SINCE = datetime(2026, 10, 1, tzinfo=timezone.utc)
+    IN = "2026-10-05T00:00:00Z"
+    BEFORE = "2026-09-20T00:00:00Z"
+    EARLIER = "2026-10-04T00:00:00Z"    # in the window, before IN
+    LATER = "2026-10-06T00:00:00Z"
+    # What a second pass reads when nothing changed during the first one.
+    FRONT = [_closed_pr(0, IN, IN), _closed_pr(1, EARLIER, EARLIER)]
 
-    def _run(self, monkeypatch, pages):
-        pages = iter(pages)
-        monkeypatch.setattr(rmp, "_throttle_search", lambda: None)
-        monkeypatch.setattr(rmp, "_gh_api", lambda *a: (200, json.dumps(next(pages))))
-        return rmp._search_merged_prs("a/b", self.SINCE, "gh")
+    def _run(self, monkeypatch, responses):
+        responses = iter(responses)
+        urls, sleeps = [], []
+        monkeypatch.setattr(rmp.time, "sleep", sleeps.append)
 
-    def test_incomplete_page_is_retried(self, monkeypatch):
-        prs = self._run(monkeypatch, [
-            {"incomplete_results": True, "items": [{"number": 1}]},
-            {"incomplete_results": False, "items": [{"number": 1}, {"number": 2}]},
-        ])
-        assert [pr["number"] for pr in prs] == [1, 2]
+        def gh_api(method, url, token):
+            urls.append(url)
+            response = next(responses)
+            if isinstance(response, Exception):
+                raise response
+            return response if isinstance(response, tuple) else (200, json.dumps(response))
+
+        monkeypatch.setattr(rmp, "_gh_api", gh_api)
+        return rmp._list_merged_prs("a/b", self.SINCE, "gh"), urls, sleeps
+
+    def test_only_prs_merged_in_the_window_are_returned(self, monkeypatch):
+        prs, urls, _ = self._run(monkeypatch, [[
+            _closed_pr(1, self.IN, self.IN),
+            _closed_pr(2, self.IN),                 # closed without a merge
+            _closed_pr(3, self.IN, self.BEFORE),    # merged earlier, commented on since
+        ]])
+        assert [pr["number"] for pr in prs] == [1]
+        assert urls == ["https://api.github.com/repos/a/b/pulls"
+                        "?state=closed&sort=updated&direction=desc&per_page=100&page=1"]
+
+    def test_paging_stops_at_the_first_pr_updated_before_the_window(self, monkeypatch):
+        full = [_closed_pr(n, self.IN, self.IN) for n in range(100)]
+        last = [_closed_pr(100, self.IN, self.IN), _closed_pr(101, self.BEFORE, self.BEFORE)]
+        last += [_closed_pr(n, self.BEFORE, self.BEFORE) for n in range(102, 200)]
+        prs, urls, _ = self._run(monkeypatch, [full, last, self.FRONT])
+        assert [pr["number"] for pr in prs] == list(range(101))
+        assert len(urls) == 3
+
+    def test_pr_repeated_on_the_next_page_is_returned_once(self, monkeypatch):
+        full = [_closed_pr(n, self.IN, self.IN) for n in range(100)]
+        prs, _, _ = self._run(monkeypatch, [full, [_closed_pr(99, self.IN, self.IN)], self.FRONT])
+        assert [pr["number"] for pr in prs] == list(range(100))
+
+    def test_pr_updated_while_paging_is_found_by_reading_the_front_again(self, monkeypatch):
+        # PR 500 was on page 2 and moved to the front after page 1 was read:
+        # page 2 repeats PR 99 instead, and only the second pass sees PR 500.
+        full = [_closed_pr(n, self.IN, self.IN) for n in range(100)]
+        shifted = [_closed_pr(99, self.IN, self.IN), _closed_pr(101, self.BEFORE, self.BEFORE)]
+        front = [_closed_pr(500, self.LATER, self.IN), _closed_pr(0, self.IN, self.IN),
+                 _closed_pr(1, self.EARLIER, self.EARLIER)]
+        prs, urls, _ = self._run(monkeypatch, [full, shifted, front])
+        assert [pr["number"] for pr in prs] == list(range(100)) + [500]
+        assert [url.rsplit("=", 1)[1] for url in urls] == ["1", "2", "1"]
+
+    def test_front_is_read_until_a_pass_fits_one_page(self, monkeypatch):
+        full = [_closed_pr(n, self.IN, self.IN) for n in range(100)]
+        busy = [_closed_pr(n, self.LATER, self.IN) for n in range(200, 300)]
+        tail = [_closed_pr(300, self.LATER, self.IN), _closed_pr(0, self.EARLIER, self.EARLIER)]
+        prs, urls, _ = self._run(monkeypatch, [full, [], busy, tail, self.FRONT])
+        assert [pr["number"] for pr in prs] == list(range(100)) + list(range(200, 301))
+        assert [url.rsplit("=", 1)[1] for url in urls] == ["1", "2", "1", "2", "1"]
         assert jsm.get_sync_failures() == []
 
-    def test_still_incomplete_page_is_a_failure(self, monkeypatch):
-        page = {"incomplete_results": True, "items": [{"number": 1}]}
-        prs = self._run(monkeypatch, [page] * (rmp._SEARCH_INCOMPLETE_RETRIES + 1))
-        assert [pr["number"] for pr in prs] == [1]
-        assert len(jsm.get_sync_failures()) == 1
+    def test_full_page_updated_in_the_same_second_ends_the_listing(self, monkeypatch):
+        # The second pass cannot get past the newest update time: stop there.
+        full = [_closed_pr(n, self.IN, self.IN) for n in range(100)]
+        old = [_closed_pr(100, self.EARLIER)]
+        prs, urls, _ = self._run(monkeypatch, [full, old, full, old])
+        assert [pr["number"] for pr in prs] == list(range(100))
+        assert len(urls) == 4
+        assert jsm.get_sync_failures() == []
 
-    def _run_responses(self, monkeypatch, responses):
-        responses = iter(responses)
-        sleeps = []
-        monkeypatch.setattr(rmp, "_throttle_search", lambda: None)
-        monkeypatch.setattr(rmp.time, "sleep", sleeps.append)
-        monkeypatch.setattr(rmp, "_gh_api", lambda *a: next(responses))
-        return rmp._search_merged_prs("a/b", self.SINCE, "gh"), sleeps
+    def test_same_second_pass_that_repeats_a_pr_reads_the_front_again(self, monkeypatch):
+        # PR 99 on both pages of the second pass: a PR moved, so read once more.
+        full = [_closed_pr(n, self.IN, self.IN) for n in range(100)]
+        old = [_closed_pr(100, self.EARLIER)]
+        shifted = [_closed_pr(99, self.IN, self.IN)] + old
+        prs, urls, _ = self._run(monkeypatch, [full, old, full, shifted, full, old])
+        assert [pr["number"] for pr in prs] == list(range(100))
+        assert len(urls) == 6
+        assert jsm.get_sync_failures() == []
+
+    def test_one_page_is_not_read_again(self, monkeypatch):
+        prs, urls, _ = self._run(monkeypatch, [[_closed_pr(n, self.IN, self.IN) for n in range(99)]])
+        assert len(prs) == 99
+        assert len(urls) == 1
+
+    def test_too_many_pages_is_a_failure(self, monkeypatch):
+        monkeypatch.setattr(rmp, "_LIST_MAX_PAGES", 2)
+        full = [_closed_pr(n, self.IN, self.IN) for n in range(100)]
+        prs, _, _ = self._run(monkeypatch, [full, full])
+        assert len(prs) == 100
+        assert len(jsm.get_sync_failures()) == 1
 
     RATE_LIMITED = (403, json.dumps({"message": "API rate limit exceeded for user ID 1."}))
 
-    def test_rate_limited_page_is_retried_after_the_window(self, monkeypatch):
-        ok = (200, json.dumps({"incomplete_results": False, "items": [{"number": 1}]}))
-        prs, sleeps = self._run_responses(monkeypatch, [self.RATE_LIMITED, ok])
+    @pytest.mark.parametrize("error", [
+        RATE_LIMITED,
+        (502, "bad gateway"),
+        http.client.RemoteDisconnected("Remote end closed connection without response"),
+    ])
+    def test_transient_error_is_retried(self, monkeypatch, error):
+        prs, _, sleeps = self._run(monkeypatch, [error, [_closed_pr(1, self.IN, self.IN)]])
         assert [pr["number"] for pr in prs] == [1]
-        assert sleeps == [rmp._SEARCH_RATE_LIMIT_WAIT]
+        assert sleeps == [rmp._LIST_RETRY_WAIT]
 
-    def test_still_rate_limited_page_is_an_error(self, monkeypatch):
-        prs, sleeps = self._run_responses(
-            monkeypatch, [self.RATE_LIMITED] * (rmp._SEARCH_RATE_LIMIT_RETRIES + 1))
+    def test_error_that_stays_is_none(self, monkeypatch):
+        prs, _, sleeps = self._run(monkeypatch, [self.RATE_LIMITED] * (rmp._LIST_RETRIES + 1))
         assert prs is None
-        assert len(sleeps) == rmp._SEARCH_RATE_LIMIT_RETRIES
+        assert len(sleeps) == rmp._LIST_RETRIES
 
     def test_other_errors_are_not_retried(self, monkeypatch):
-        prs, sleeps = self._run_responses(monkeypatch, [(403, json.dumps({"message": "Forbidden"}))])
+        prs, _, sleeps = self._run(monkeypatch, [(403, json.dumps({"message": "Forbidden"}))])
         assert prs is None
         assert sleeps == []
 
@@ -494,11 +569,11 @@ class TestBackportTitle:
 # ---------------------------------------------------------------------------
 
 class TestReconcileMain:
-    def _run(self, monkeypatch, argv, search):
+    def _run(self, monkeypatch, argv, list_prs):
         monkeypatch.setenv("GITHUB_TOKEN", "gh")
         monkeypatch.setenv("JIRA_AUTH", "u:t")
         monkeypatch.setattr(sys, "argv", ["reconcile_merged_prs.py"] + argv)
-        monkeypatch.setattr(rmp, "_search_merged_prs", search)
+        monkeypatch.setattr(rmp, "_list_merged_prs", list_prs)
         monkeypatch.setattr(rmp, "get_jira_account_id", lambda auth: "sync-bot")
         seen = []
         monkeypatch.setattr(rmp, "reconcile_pr",
@@ -508,12 +583,12 @@ class TestReconcileMain:
 
     def test_recent_merges_are_skipped(self, monkeypatch):
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        prs = [dict(PR), dict(PR, number=2, pull_request={"merged_at": now})]
+        prs = [dict(PR), dict(PR, number=2, merged_at=now)]
         code, seen = self._run(monkeypatch, ["--repositories", "a/b"], lambda *a: prs)
         assert code == 0
         assert seen == [("a/b", 16391, False, "sync-bot")]
 
-    def test_search_failure_fails_the_run_but_other_repos_still_run(self, monkeypatch):
+    def test_list_failure_fails_the_run_but_other_repos_still_run(self, monkeypatch):
         code, seen = self._run(monkeypatch, ["--repositories", "a/b, c/d", "--dry-run"],
                                lambda repo, *a: None if repo == "a/b" else [dict(PR)])
         assert code == 1

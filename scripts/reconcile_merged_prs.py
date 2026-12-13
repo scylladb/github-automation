@@ -26,7 +26,7 @@ import os
 import sys
 import time
 from datetime import datetime, timedelta, timezone
-from urllib.parse import quote
+from http.client import HTTPException
 from urllib.error import URLError
 
 from jira_sync_logic import extract_closed_pr_jira_keys
@@ -48,81 +48,95 @@ from jira_sync_modules import (
 
 _NO_KEYS = ["__NO_KEYS_FOUND__"]
 
-# The search API returns at most 1000 results (10 pages of 100).
-_SEARCH_MAX_PAGES = 10
+# Upper bound on the pages (of 100) read per repository: far above what any
+# repository closes or touches in a reconcile window.
+_LIST_MAX_PAGES = 50
 
-# The search API allows 30 requests per minute; space every request (across
-# all repositories, not just between pages of one) to stay under it.
-_SEARCH_MIN_INTERVAL = 2.1
-_last_search_at = 0.0
-
-# How many times a page GitHub marks as incomplete (search timed out) is retried.
-_SEARCH_INCOMPLETE_RETRIES = 2
-
-# The 30/min search quota is per user, so other jobs using the same token can
-# use it up. When GitHub rejects a search for that, wait for the one-minute
-# window to reset and retry instead of skipping the repository.
-_SEARCH_RATE_LIMIT_RETRIES = 2
-_SEARCH_RATE_LIMIT_WAIT = 61
+# How many times a page that failed (network error, HTTP 5xx, rate limit) is
+# retried, and how long to wait before each retry. GitHub asks for at least a
+# minute after a rate limit when it gives no Retry-After.
+_LIST_RETRIES = 2
+_LIST_RETRY_WAIT = 61
 
 
-def _is_rate_limited(code: int, body: str) -> bool:
-    return code in (403, 429) and "rate limit" in body.lower()
+def _get_closed_prs_page(owner_repo: str, page: int, gh_token: str) -> list | None:
+    """Return one page of the closed PRs of *owner_repo*, or None on error."""
+    url = (f"https://api.github.com/repos/{owner_repo}/pulls"
+           f"?state=closed&sort=updated&direction=desc&per_page=100&page={page}")
+    for attempt in range(_LIST_RETRIES + 1):
+        try:
+            code, body = _gh_api("GET", url, gh_token)
+            data = json.loads(body) if code == 200 else None
+        except (OSError, HTTPException, ValueError) as exc:
+            code, data = 0, None
+            body = str(exc)
+        if isinstance(data, list):
+            return data
+        transient = code == 0 or code >= 500 or (code in (403, 429) and "rate limit" in body.lower())
+        if attempt == _LIST_RETRIES or not transient:
+            break
+        print(f"Warning: listing the PRs of {owner_repo} failed (page {page}, HTTP {code}), "
+              f"retrying in {_LIST_RETRY_WAIT}s.")
+        time.sleep(_LIST_RETRY_WAIT)
+    print(f"Error: listing the PRs of {owner_repo} failed (page {page}, HTTP {code}): {body[:300]}")
+    return None
 
 
-def _throttle_search() -> None:
-    global _last_search_at
-    wait = _last_search_at + _SEARCH_MIN_INTERVAL - time.monotonic()
-    if wait > 0:
-        time.sleep(wait)
-    _last_search_at = time.monotonic()
+def _list_merged_prs(owner_repo: str, since: datetime, gh_token: str) -> list[dict] | None:
+    """Return the PRs of *owner_repo* merged at or after *since*, or None on error.
 
-
-def _search_merged_prs(owner_repo: str, since: datetime, gh_token: str) -> list[dict] | None:
-    """Return the PRs of *owner_repo* merged at or after *since*, or None on error."""
-    query = f"repo:{owner_repo} is:pr is:merged merged:>={since.strftime('%Y-%m-%dT%H:%M:%SZ')}"
+    Lists the closed PRs, most recently updated first, and stops at the first
+    one last updated before *since*: a PR is never updated before its merge, so
+    no PR past that point was merged in the window. When that took more than
+    one page, the front is read again for the PRs updated meanwhile. This uses
+    the core API quota; the search API allows only 30 requests per minute per
+    user, which other jobs running as the same user kept using up.
+    """
     items: list[dict] = []
     seen: set[int] = set()
-    for page in range(1, _SEARCH_MAX_PAGES + 1):
-        # Sort by creation time: unlike "updated", it does not reorder while we
-        # page, so a PR commented on mid-run is not skipped at a page boundary.
-        url = (f"https://api.github.com/search/issues?q={quote(query)}"
-               f"&sort=created&order=asc&per_page=100&page={page}")
-        for _attempt in range(_SEARCH_INCOMPLETE_RETRIES + 1):
-            for rate_limit_attempt in range(_SEARCH_RATE_LIMIT_RETRIES + 1):
-                _throttle_search()
-                try:
-                    code, body = _gh_api("GET", url, gh_token)
-                    data = json.loads(body) if code == 200 else None
-                except (URLError, ValueError) as exc:
-                    code, data = 0, None
-                    body = str(exc)
-                if rate_limit_attempt == _SEARCH_RATE_LIMIT_RETRIES or not _is_rate_limited(code, body):
-                    break
-                print(f"Warning: search rate limit hit for {owner_repo} (page {page}), "
-                      f"retrying in {_SEARCH_RATE_LIMIT_WAIT}s.")
-                time.sleep(_SEARCH_RATE_LIMIT_WAIT)
-            if not isinstance(data, dict):
-                print(f"Error: PR search for {owner_repo} failed (page {page}, HTTP {code}): {body[:300]}")
+    # A pass reads from the first page down to the first PR updated before
+    # stop_before. A PR updated during a pass of several pages moves to the
+    # front: it can be missed by that pass, and the PRs it shifts down can show
+    # up twice. So after such a pass the front is read again, down to the
+    # newest update time the pass saw. A pass of one page cannot miss a PR.
+    # Neither can a pass that reaches no newer time (100 PRs updated in the
+    # same second fill the first page) and repeats no PR: nothing moved.
+    stop_before = since
+    pages_read = 0
+    while pages_read < _LIST_MAX_PAGES:
+        newest = None
+        in_pass: set[int] = set()
+        repeated = False
+        page = 0
+        more = True
+        while more and pages_read < _LIST_MAX_PAGES:
+            page += 1
+            pages_read += 1
+            page_items = _get_closed_prs_page(owner_repo, page, gh_token)
+            if page_items is None:
                 return None
-            if not data.get("incomplete_results"):
-                break
-            print(f"Warning: GitHub returned incomplete search results for {owner_repo} (page {page}).")
-        else:
-            # A short incomplete page would also end the paging below, so the
-            # merged PRs it left out would be skipped without any error.
-            record_sync_failure(f"{owner_repo}: GitHub search results stayed incomplete (page {page}), "
-                                "some merged PRs may not have been reconciled")
-        page_items = data.get("items") or []
-        for item in page_items:
-            if item.get("number") not in seen:
-                seen.add(item.get("number"))
-                items.append(item)
-        if len(page_items) < 100:
+            more = len(page_items) == 100
+            for item in page_items:
+                updated_at = _parse_github_time(item.get("updated_at"))
+                if updated_at is not None:
+                    if updated_at < stop_before:
+                        more = False
+                        break
+                    if newest is None or updated_at > newest:
+                        newest = updated_at
+                repeated = repeated or item.get("number") in in_pass
+                in_pass.add(item.get("number"))
+                merged_at = _parse_github_time(item.get("merged_at"))
+                if merged_at is not None and merged_at >= since and item.get("number") not in seen:
+                    seen.add(item.get("number"))
+                    items.append(item)
+        if more:
             break
-    else:
-        record_sync_failure(f"{owner_repo}: more than {_SEARCH_MAX_PAGES * 100} merged PRs, "
-                            "the rest were not reconciled (lower --days)")
+        if page == 1 or newest is None or (newest == stop_before and not repeated):
+            return items
+        stop_before = newest
+    record_sync_failure(f"{owner_repo}: read {_LIST_MAX_PAGES} pages of closed PRs without reaching the end "
+                        "of the window, the rest were not reconciled (lower --days)")
     return items
 
 
@@ -183,7 +197,7 @@ def reconcile_pr(
     pr_title = pr.get("title") or ""
     pr_body = pr.get("body") or ""
     pr_url = pr.get("html_url") or f"https://github.com/{owner_repo}/pull/{pr_number}"
-    merged_at = _parse_github_time((pr.get("pull_request") or {}).get("merged_at"))
+    merged_at = _parse_github_time(pr.get("merged_at"))
     if merged_at is None:
         record_sync_failure(f"{owner_repo}#{pr_number}: could not read the merge time")
         return []
@@ -239,9 +253,10 @@ def reconcile_pr(
         return []
 
     # Same target and the same rule as the "closed" handler (PM-365). It is
-    # resolved only now, when some issue is known to move: the search results
-    # carry no base branch, so for scylladb/scylladb it is read from the API.
-    target_name, target_id = resolve_merged_target(owner_repo, pr_number, gh_token)
+    # resolved only now, when some issue is known to move. The listed PR
+    # carries its base branch, so no request is needed to read it.
+    target_name, target_id = resolve_merged_target(
+        owner_repo, pr_number, gh_token, base_ref_hint=(pr.get("base") or {}).get("ref") or "")
 
     print(f"MISSED: {owner_repo}#{pr_number} (merged {merged_at.isoformat()}) left open: {missed} "
           f"-> {target_name}")
@@ -254,7 +269,7 @@ def reconcile_pr(
     # before the transition would add a new comment on every retry.
     closed = jira_status_transition(details_csv, target_name, target_id, jira_auth)
     if closed:
-        # The search result carries the PR's author and assignees, like the
+        # The listed PR carries its author and assignees, like the
         # PR itself, so naming them costs no request (PM-366).
         author, assignees = get_pr_people(owner_repo, pr_number, gh_token, pr=pr)
         add_comment_to_jira(
@@ -304,13 +319,13 @@ def main() -> int:
 
     reconciled: list[str] = []
     for owner_repo in repositories:
-        prs = _search_merged_prs(owner_repo, since, gh_token)
+        prs = _list_merged_prs(owner_repo, since, gh_token)
         if prs is None:
             record_sync_failure(f"could not list the merged PRs of {owner_repo}")
             continue
         print(f"{owner_repo}: {len(prs)} PR(s) merged since {since.date().isoformat()}")
         for pr in prs:
-            merged_at = _parse_github_time((pr.get("pull_request") or {}).get("merged_at"))
+            merged_at = _parse_github_time(pr.get("merged_at"))
             if merged_at is not None and merged_at > newest:
                 continue
             print(f"::group::{owner_repo}#{pr['number']}")
