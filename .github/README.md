@@ -158,9 +158,16 @@ on:
     types: [closed]
 ```
 - Run with `event_type: 'closed'` for any closed `backport/*` PR, merged or not
-- Deletes the PR's head branch if it lives in the caller's repo and the GitHub App opened the PR; leaves anything else alone
+- Deletes the PR's head branch if it lives in the caller's repo or its `branch_repo` and the GitHub App opened the PR; leaves anything else alone
 - Needs `app_client_id` and `app_private_key`; `jira_auth` is not needed. Without the app secrets it does nothing
-- Auto-delete on merge skips PRs closed without merging, so this keeps app-created branches from piling up
+- Auto-delete on merge skips PRs closed without merging and branches in `branch_repo`, so this keeps app-created branches from piling up
+
+### Backport Branches in a Separate Repo
+Set `branch_repo` to the name of a fork of the caller's repo with the same owner (e.g. `branch_repo: scylla-pkg-backports`):
+- Backport branches of the caller's repo are pushed there, and the PRs are opened from there into the caller's repo
+- Developers can push fixes to backport branches with write access on the fork only
+- The GitHub App must be installed on the fork; the app tokens then cover it
+- Submodule backports in other repos are not affected
 
 ## Example Workflows
 

@@ -50,6 +50,15 @@ on:
         required: false
         type: boolean
         default: false
+      branch_repo:
+        description: >-
+          Name of a fork of the calling repo, with the same owner, to push the calling
+          repo's backport branches to (e.g. 'scylla-pkg-backports'). The backport PRs are
+          opened from there into the calling repo, so developers can push fixes to them
+          with write access on the fork only. Needs the GitHub App installed on the fork.
+        required: false
+        type: string
+        default: ''
       submodule_repositories:
         description: >-
           Comma-separated names of the repos (same owner) that submodule backports are
@@ -120,6 +129,7 @@ jobs:
       HAS_APP: ${{ secrets.app_client_id != '' && secrets.app_private_key != '' }}
       # The App token can't push to the scylladbbot fork, so the App implies same-repo branches
       BACKPORT_SAME_REPO: ${{ inputs.same_repo_branches || (secrets.app_client_id != '' && secrets.app_private_key != '') }}
+      BACKPORT_BRANCH_REPO: ${{ inputs.branch_repo }}
     steps:
       - name: Check credentials
         id: creds
@@ -129,6 +139,7 @@ jobs:
           HAS_APP_KEY: ${{ secrets.app_private_key != '' }}
           HAS_JIRA: ${{ secrets.jira_auth != '' }}
           EVENT_TYPE: ${{ inputs.event_type }}
+          SUBMODULE_REPOS: ${{ inputs.submodule_repositories }}
         run: |
           if [[ "$HAS_JIRA" != "true" ]]; then
             echo "::error::No jira_auth secret: it is required for event_type $EVENT_TYPE."
@@ -143,6 +154,9 @@ jobs:
             exit 1
           fi
           echo "repo_name=${GITHUB_REPOSITORY#*/}" >> "$GITHUB_OUTPUT"
+          # Repos the GitHub App token must cover: this one, the submodule repos and the branch repo
+          token_repos="${GITHUB_REPOSITORY#*/}${SUBMODULE_REPOS:+,$SUBMODULE_REPOS}${BACKPORT_BRANCH_REPO:+,$BACKPORT_BRANCH_REPO}"
+          echo "token_repos=${token_repos}" >> "$GITHUB_OUTPUT"
 
       - name: Create GitHub App token
         id: app_token
@@ -151,11 +165,11 @@ jobs:
         with:
           client-id: ${{ secrets.app_client_id }}
           private-key: ${{ secrets.app_private_key }}
-          # Only this repo, unless submodule backports need more
-          owner: ${{ inputs.submodule_repositories != '' && github.repository_owner || '' }}
+          # Only this repo, unless submodule backports or the branch repo need more
+          owner: ${{ steps.creds.outputs.token_repos != steps.creds.outputs.repo_name && github.repository_owner || '' }}
           repositories: >-
-            ${{ inputs.submodule_repositories != ''
-              && format('{0},{1}', steps.creds.outputs.repo_name, inputs.submodule_repositories) || '' }}
+            ${{ steps.creds.outputs.token_repos != steps.creds.outputs.repo_name
+              && steps.creds.outputs.token_repos || '' }}
 
       - name: Dump inputs
         run: |
@@ -408,6 +422,11 @@ jobs:
         with:
           client-id: ${{ secrets.app_client_id }}
           private-key: ${{ secrets.app_private_key }}
+          # The resolver also pushes to backport branches in the branch repo
+          owner: ${{ inputs.branch_repo != '' && github.repository_owner || '' }}
+          repositories: >-
+            ${{ inputs.branch_repo != ''
+              && format('{0},{1}', github.event.repository.name, inputs.branch_repo) || '' }}
 
       - name: Checkout calling repository
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
@@ -484,8 +503,8 @@ jobs:
           CONFLICTED_PRS=""
           for author in "--author=scylladbbot" ${APP_SLUG:+"--app=${APP_SLUG}"}; do
             PRS=$(gh_retry pr list --repo "${{ github.repository }}" \
-              "$author" --label conflicts --draft --limit 1000 --json number,headRefName,baseRefName,headRepositoryOwner \
-              --jq '.[] | "\(.number) \(.headRefName) \(.baseRefName) \(.headRepositoryOwner.login)"') || {
+              "$author" --label conflicts --draft --limit 1000 --json number,headRefName,baseRefName,headRepositoryOwner,headRepository \
+              --jq '.[] | "\(.number) \(.headRefName) \(.baseRefName) \(.headRepositoryOwner.login) \(.headRepository.name)"') || {
               echo "::warning::Failed to list conflicted PRs due to GitHub API issues, skipping."
               exit 0
             }
@@ -521,13 +540,14 @@ jobs:
           echo "$DOCKERHUB_TOKEN" | podman login docker.io -u "$DOCKERHUB_USERNAME" --password-stdin
 
           FAILED=0
-          while read -r PR_NUMBER HEAD_BRANCH BASE_BRANCH FORK_OWNER; do
-            echo "::group::Resolving conflicts on PR #${PR_NUMBER} (${FORK_OWNER}:${HEAD_BRANCH} -> ${BASE_BRANCH})"
+          while read -r PR_NUMBER HEAD_BRANCH BASE_BRANCH FORK_OWNER HEAD_REPO; do
+            echo "::group::Resolving conflicts on PR #${PR_NUMBER} (${FORK_OWNER}/${HEAD_REPO}:${HEAD_BRANCH} -> ${BASE_BRANCH})"
 
-            # The GitHub App token only covers this repo, so it can't push to a fork head
-            # (e.g. scylladbbot PRs opened before the switch to the App). Skip those.
-            if [ -n "$APP_SLUG" ] && [ "$FORK_OWNER" != "${{ github.repository_owner }}" ]; then
-              echo "::warning::PR #${PR_NUMBER} is opened from ${FORK_OWNER}, which the GitHub App token can't push to, skipping."
+            # The GitHub App token only covers this repo and the branch repo, so it can't push
+            # to other heads (e.g. scylladbbot PRs opened before the switch to the App). Skip those.
+            if [ -n "$APP_SLUG" ] && { [ "$FORK_OWNER" != "${{ github.repository_owner }}" ] \
+                || { [ "$HEAD_REPO" != "${{ github.event.repository.name }}" ] && [ "$HEAD_REPO" != "${{ inputs.branch_repo }}" ]; }; }; then
+              echo "::warning::PR #${PR_NUMBER} is opened from ${FORK_OWNER}/${HEAD_REPO}, which the GitHub App token can't push to, skipping."
               echo "::endgroup::"
               continue
             fi
@@ -549,8 +569,8 @@ jobs:
             git am --abort 2>/dev/null || true
             git reset -q --hard
             git clean -fdq
-            git remote add fork "https://github.com/${FORK_OWNER}/$(echo '${{ github.repository }}' | cut -d/ -f2).git" 2>/dev/null || true
-            git remote set-url fork "https://github.com/${FORK_OWNER}/$(echo '${{ github.repository }}' | cut -d/ -f2).git"
+            git remote add fork "https://github.com/${FORK_OWNER}/${HEAD_REPO}.git" 2>/dev/null || true
+            git remote set-url fork "https://github.com/${FORK_OWNER}/${HEAD_REPO}.git"
             git fetch fork "${HEAD_BRANCH}"
             git fetch origin "${BASE_BRANCH}"
             git checkout -B "${HEAD_BRANCH}" "fork/${HEAD_BRANCH}"
@@ -574,7 +594,7 @@ jobs:
             # Configure git credential for the container (embed token in remote URL)
             cd "${{ github.workspace }}/repo"
             git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
-            git remote set-url fork "https://x-access-token:${GH_TOKEN}@github.com/${FORK_OWNER}/$(echo '${{ github.repository }}' | cut -d/ -f2).git"
+            git remote set-url fork "https://x-access-token:${GH_TOKEN}@github.com/${FORK_OWNER}/${HEAD_REPO}.git"
 
             # Run opencode resolve-conflicts via Docker
             RESOLVE_STATUS=0
@@ -659,11 +679,14 @@ jobs:
 
   cleanup-branch:
     # Delete a backport branch the GitHub App created once its PR is closed,
-    # merged or not. Auto-delete on merge skips closed PRs, and the rulesets
-    # block deleting backport/* branches for anyone but the bypass actors.
+    # merged or not. Auto-delete on merge skips closed PRs and branches in the
+    # branch repo, and the rulesets block deleting backport/* branches for
+    # anyone but the bypass actors.
     if: >-
       inputs.event_type == 'closed'
-      && github.event.pull_request.head.repo.full_name == github.repository
+      && (github.event.pull_request.head.repo.full_name == github.repository
+          || (inputs.branch_repo != ''
+              && github.event.pull_request.head.repo.full_name == format('{0}/{1}', github.repository_owner, inputs.branch_repo)))
       && startsWith(github.event.pull_request.head.ref, 'backport/')
     runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions: {}
@@ -678,6 +701,10 @@ jobs:
           client-id: ${{ secrets.app_client_id }}
           private-key: ${{ secrets.app_private_key }}
           permission-contents: write
+          owner: ${{ inputs.branch_repo != '' && github.repository_owner || '' }}
+          repositories: >-
+            ${{ inputs.branch_repo != ''
+              && format('{0},{1}', github.event.repository.name, inputs.branch_repo) || '' }}
 
       - name: Delete the backport branch
         env:
@@ -685,6 +712,7 @@ jobs:
           APP_SLUG: ${{ steps.app_token.outputs.app-slug }}
           AUTHOR: ${{ github.event.pull_request.user.login }}
           BRANCH: ${{ github.event.pull_request.head.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         run: |
           if [[ "$HAS_APP" != "true" ]]; then
             echo "No GitHub App configured: leaving $BRANCH alone"
@@ -697,7 +725,7 @@ jobs:
           # The app is a ruleset bypass actor, so it may delete backport/* branches.
           # 404, or 422 "Reference does not exist": already deleted (e.g. by
           # auto-delete on merge). Any other 422 (e.g. a ruleset violation) fails.
-          if out=$(gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$BRANCH" 2>&1); then
+          if out=$(gh api -X DELETE "repos/$HEAD_REPO/git/refs/heads/$BRANCH" 2>&1); then
             echo "Deleted $BRANCH"
           elif grep -qE 'HTTP 404|Reference does not exist' <<< "$out"; then
             echo "$BRANCH is already gone"
