@@ -52,24 +52,42 @@ JIRA_BASE_URL = "https://scylladb.atlassian.net"
 # repo itself, so a repo-scoped token (e.g. a GitHub App) is enough and developers can
 # push conflict fixes to them.
 SAME_REPO_BRANCHES = os.environ.get("BACKPORT_SAME_REPO", "").lower() == "true"
+# With BACKPORT_BRANCH_REPO=<name> the calling repo's backport branches are pushed to that
+# repo instead: a fork of the calling repo with the same owner, where developers may have
+# write access without having it on the calling repo. Submodule repos are not affected.
+BRANCH_REPO = os.environ.get("BACKPORT_BRANCH_REPO", "").strip()
 FORK_OWNER = "scylladbbot"
 # Logins that open backport PRs: scylladbbot, plus the GitHub App bot when one is used.
 BOT_LOGINS = {FORK_OWNER} | ({os.environ["BACKPORT_BOT_LOGIN"]} if os.environ.get("BACKPORT_BOT_LOGIN") else set())
 
 
+def backport_branch_repo(repo) -> Optional[str]:
+    """Name of the same-owner repo the branches of repo are pushed to, if one is set."""
+    if BRANCH_REPO and repo.full_name == os.environ.get("GITHUB_REPOSITORY"):
+        return BRANCH_REPO
+    return None
+
+
+def _owner_hosts_branches(repo) -> bool:
+    return SAME_REPO_BRANCHES or backport_branch_repo(repo) is not None
+
+
 def backport_head_owner(repo) -> str:
     """Owner of the backport branch, as used in a PR head ('owner:branch')."""
-    return repo.owner.login if SAME_REPO_BRANCHES else FORK_OWNER
+    return repo.owner.login if _owner_hosts_branches(repo) else FORK_OWNER
 
 
 def backport_clone_url(repo) -> str:
     """Authenticated URL of the target repo."""
-    user = "x-access-token" if SAME_REPO_BRANCHES else FORK_OWNER
+    user = "x-access-token" if _owner_hosts_branches(repo) else FORK_OWNER
     return f'https://{user}:{github_token}@github.com/{repo.full_name}.git'
 
 
 def backport_push_url(repo) -> str:
     """Authenticated URL the backport branch is pushed to."""
+    branch_repo = backport_branch_repo(repo)
+    if branch_repo:
+        return f'https://x-access-token:{github_token}@github.com/{repo.owner.login}/{branch_repo}.git'
     if SAME_REPO_BRANCHES:
         return backport_clone_url(repo)
     return f'https://{FORK_OWNER}:{github_token}@github.com/{FORK_OWNER}/{repo.name}.git'
@@ -78,12 +96,49 @@ def backport_push_url(repo) -> str:
 def backport_heads(repo, branch: str) -> List[str]:
     """PR heads to look for when checking whether a backport PR already exists.
 
-    In same-repo mode PRs opened earlier from the fork are still matched.
+    PRs opened earlier from the scylladbbot fork are still matched. A branch repo's
+    PRs are not reliably matched by these heads: use find_backport_pulls.
     """
     heads = [f'{backport_head_owner(repo)}:{branch}']
-    if SAME_REPO_BRANCHES:
+    if _owner_hosts_branches(repo):
         heads.append(f'{FORK_OWNER}:{branch}')
     return heads
+
+
+def create_backport_pull(repo, branch: str, **kwargs):
+    """Open the backport PR for branch, from the branch repo when one is set.
+
+    A PR from a fork with the same owner needs head_repo: 'owner:branch' alone
+    would name the branch in repo itself.
+    """
+    branch_repo = backport_branch_repo(repo)
+    if branch_repo:
+        kwargs['head_repo'] = branch_repo
+    return repo.create_pull(head=f'{backport_head_owner(repo)}:{branch}', **kwargs)
+
+
+def find_backport_pulls(repo, branch: str, base: str, state: str = 'open', **kwargs):
+    """Yield the PRs into repo whose head is the backport branch.
+
+    The list API's head filter takes only 'owner:branch', so it cannot tell a
+    same-owner branch repo apart from repo itself. With a branch repo, the PRs
+    into base are also listed, newest first, and matched on their head repo and
+    ref. The PR for 'backport/<N>/...' is opened after PR N, so the listing
+    stops at PR N rather than paging through the base's whole history.
+    """
+    for head in backport_heads(repo, branch):
+        yield from repo.get_pulls(state=state, head=head, **kwargs)
+    branch_repo = backport_branch_repo(repo)
+    if branch_repo:
+        head_repo = f'{repo.owner.login}/{branch_repo}'
+        source = re.match(r'backport/(\d+)/', branch)
+        oldest = int(source.group(1)) if source else 0
+        newest_first = {**kwargs, 'sort': 'created', 'direction': 'desc'}
+        for pull in repo.get_pulls(state=state, base=base, **newest_first):
+            if pull.number <= oldest:
+                break
+            if pull.head.ref == branch and pull.head.repo and pull.head.repo.full_name == head_repo:
+                yield pull
 
 
 # GitHub Actions run URL for error reporting
@@ -1485,10 +1540,10 @@ def create_pull_request(repo, new_branch_name, base_branch_name, pr, backport_pr
     
     head = f'{backport_head_owner(repo)}:{new_branch_name}'
     try:
-        backport_pr = repo.create_pull(
+        backport_pr = create_backport_pull(
+            repo, new_branch_name,
             title=backport_pr_title,
             body=pr_body,
-            head=head,
             base=base_branch_name,
             draft=is_draft or bool(draft_reason)
         )
@@ -1498,7 +1553,7 @@ def create_pull_request(repo, new_branch_name, base_branch_name, pr, backport_pr
             logging.warning(f'A pull request already exists for {head}')
             # Try to find and return the existing PR
             try:
-                pulls = repo.get_pulls(state='open', head=head)
+                pulls = find_backport_pulls(repo, new_branch_name, base_branch_name)
                 for existing_pr in pulls:
                     logging.info(f"Found existing PR: {existing_pr.html_url}")
                     # Update the body with the latest info
@@ -2045,12 +2100,10 @@ def backport_submodule_commits(g, target_repo, branch: str, version: str, commit
     backport PR there (a draft if there were conflicts). Returns the PR, or None on failure.
     """
     new_branch_name = f'backport/{pr.number}/to-{version}'
-    head = f'{backport_head_owner(target_repo)}:{new_branch_name}'
-    for existing_head in backport_heads(target_repo, new_branch_name):
-        for existing in target_repo.get_pulls(state='all', head=existing_head):
-            logging.info(f"Submodule backport PR already exists: {existing.html_url}")
-            return existing
-    if not SAME_REPO_BRANCHES:
+    for existing in find_backport_pulls(target_repo, new_branch_name, branch, state='all'):
+        logging.info(f"Submodule backport PR already exists: {existing.html_url}")
+        return existing
+    if not _owner_hosts_branches(target_repo):
         get_bot_fork(g, target_repo)
     with tempfile.TemporaryDirectory() as local_repo_path:
         try:
@@ -2083,8 +2136,8 @@ def backport_submodule_commits(g, target_repo, branch: str, version: str, commit
     body += ''.join(f'- (cherry picked from commit {c.sha})\n' for c in commits)
     body += f'\nNeeded for the backport of {pr.html_url}'
     try:
-        sub_pr = target_repo.create_pull(title=f'[Backport {version}] {title}', body=body,
-                                         head=head, base=branch, draft=is_draft)
+        sub_pr = create_backport_pull(target_repo, new_branch_name, title=f'[Backport {version}] {title}',
+                                      body=body, base=branch, draft=is_draft)
     except GithubException as e:
         logging.error(f'Failed to create submodule backport PR: {e}')
         return None
@@ -2347,22 +2400,19 @@ def find_existing_backport_pr(repo, original_pr_number: int, version: str, origi
     """
     # Search for PRs with the backport branch naming pattern for this specific source PR
     branch_pattern = f"backport/{original_pr_number}/to-{version}"
-    heads = backport_heads(repo, branch_pattern)
+    target_branch = get_branch_name(repo.full_name, version)
     try:
         # Check open PRs first
-        for head in heads:
-            pulls = repo.get_pulls(state='open', head=head)
-            for pull in pulls:
-                logging.info(f"Found existing open backport PR #{pull.number} for version {version}")
-                return pull
+        for pull in find_backport_pulls(repo, branch_pattern, target_branch):
+            logging.info(f"Found existing open backport PR #{pull.number} for version {version}")
+            return pull
 
         # Also check all PRs (including merged/closed) to prevent re-creating backports
         # This handles race conditions and cases where the PR was just merged
-        for head in heads:
-            pulls = repo.get_pulls(state='all', head=head, sort='created', direction='desc')
-            for pull in pulls:
-                logging.info(f"Found existing backport PR #{pull.number} (state: {pull.state}) for version {version}")
-                return pull
+        for pull in find_backport_pulls(repo, branch_pattern, target_branch, state='all',
+                                        sort='created', direction='desc'):
+            logging.info(f"Found existing backport PR #{pull.number} (state: {pull.state}) for version {version}")
+            return pull
     except Exception as e:
         logging.warning(f"Error searching for existing backport PR: {e}")
 
@@ -2373,7 +2423,6 @@ def find_existing_backport_pr(repo, original_pr_number: int, version: str, origi
     # We verify the title matches to avoid false positives from unrelated backport PRs.
     if original_pr_title:
         try:
-            target_branch = get_branch_name(repo.full_name, version)
             pulls = repo.get_pulls(state='open', base=target_branch)
             expected_title = f'[Backport {version}] {extract_original_title(original_pr_title)}'
             for pull in pulls:

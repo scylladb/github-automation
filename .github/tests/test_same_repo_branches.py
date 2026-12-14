@@ -150,3 +150,132 @@ class TestBackportPush:
         assert clone_url.startswith("https://x-access-token:")
         assert push_args[0] == clone_url
         assert push_args[1] == "backport/10/to-2026.4"
+
+
+@pytest.fixture
+def branch_repo(bp_module, monkeypatch):
+    """Branches of scylladb/scylla-pkg go to the same-owner fork scylla-pkg-backports."""
+    monkeypatch.setenv("GITHUB_REPOSITORY", "scylladb/scylla-pkg")
+    with patch.object(bp_module, "SAME_REPO_BRANCHES", True), \
+         patch.object(bp_module, "BRANCH_REPO", "scylla-pkg-backports"):
+        yield
+
+
+class TestBranchRepoMode:
+    def test_head_owner_is_repo_owner(self, bp_module, make_repo, branch_repo):
+        assert bp_module.backport_head_owner(_repo(make_repo)) == "scylladb"
+
+    def test_clone_from_target_push_to_branch_repo(self, bp_module, make_repo, branch_repo):
+        token = bp_module.github_token
+        repo = _repo(make_repo)
+        assert bp_module.backport_clone_url(repo) == \
+            f"https://x-access-token:{token}@github.com/scylladb/scylla-pkg.git"
+        assert bp_module.backport_push_url(repo) == \
+            f"https://x-access-token:{token}@github.com/scylladb/scylla-pkg-backports.git"
+
+    def test_heads_match_owner_and_old_fork(self, bp_module, make_repo, branch_repo):
+        assert bp_module.backport_heads(_repo(make_repo), "backport/10/to-2026.4") == \
+            ["scylladb:backport/10/to-2026.4", "scylladbbot:backport/10/to-2026.4"]
+
+    def test_create_pull_request_passes_head_repo(self, bp_module, make_pr, make_repo, branch_repo):
+        repo = _repo(make_repo)
+        repo.create_pull.return_value = make_pr(number=42)
+        pr = make_pr(number=10, labels=[])
+
+        bp_module.create_pull_request(repo, "backport/10/to-2026.4", "branch-2026.4", pr,
+                                      "[Backport 2026.4] Fix", ["abc123"])
+
+        kwargs = repo.create_pull.call_args.kwargs
+        assert kwargs["head"] == "scylladb:backport/10/to-2026.4"
+        assert kwargs["head_repo"] == "scylla-pkg-backports"
+
+    def test_pushes_to_branch_repo(self, bp_module, make_pr, make_repo, make_commit, branch_repo):
+        clone_url, push_args = TestBackportPush()._run_backport(bp_module, _repo(make_repo), make_pr, make_commit)
+        assert clone_url.endswith("@github.com/scylladb/scylla-pkg.git")
+        assert push_args[0].endswith("@github.com/scylladb/scylla-pkg-backports.git")
+        assert push_args[1] == "backport/10/to-2026.4"
+
+    @staticmethod
+    def _fork_pr(make_pr, number, head_repo="scylladb/scylla-pkg-backports",
+                 ref="backport/10/to-2026.4", state="open"):
+        pr = make_pr(number=number, state=state)
+        pr.head = MagicMock()
+        pr.head.ref = ref
+        pr.head.repo.full_name = head_repo
+        return pr
+
+    def test_find_existing_matches_open_fork_pr_by_head_repo(self, bp_module, make_pr, make_repo, branch_repo):
+        """The head filter cannot name the branch repo, so PRs into the base are matched."""
+        repo = _repo(make_repo)
+        other_ref = self._fork_pr(make_pr, 17, ref="backport/11/to-2026.4")
+        other_repo = self._fork_pr(make_pr, 16, head_repo="scylladb/scylla-pkg")
+        fork_pr = self._fork_pr(make_pr, 15)
+        # open: new head, old head, PRs into the base
+        repo.get_pulls.side_effect = [[], [], [other_ref, other_repo, fork_pr]]
+
+        result = bp_module.find_existing_backport_pr(repo, 10, "2026.4")
+
+        assert result.number == 15
+        assert repo.get_pulls.call_args_list[2].kwargs == {
+            "state": "open", "base": "next-2026.4", "sort": "created", "direction": "desc"}
+
+    def test_base_scan_stops_at_source_pr(self, bp_module, make_pr, make_repo, branch_repo):
+        """PRs opened before the source PR can't be its backport, so the listing stops there."""
+        repo = _repo(make_repo)
+
+        def pulls():
+            yield make_pr(number=10)
+            raise AssertionError("listed past the source PR")
+
+        repo.get_pulls.side_effect = [[], [], pulls()]
+
+        assert list(bp_module.find_backport_pulls(repo, "backport/10/to-2026.4", "next-2026.4")) == []
+
+    def test_find_existing_matches_merged_fork_pr(self, bp_module, make_pr, make_repo, branch_repo):
+        repo = _repo(make_repo)
+        merged = self._fork_pr(make_pr, 18, state="closed")
+        # open: new head, old head, base; all: new head, old head, base
+        repo.get_pulls.side_effect = [[], [], [], [], [], [merged]]
+
+        result = bp_module.find_existing_backport_pr(repo, 10, "2026.4")
+
+        assert result.number == 18
+        assert repo.get_pulls.call_args_list[5].kwargs["state"] == "all"
+        assert repo.get_pulls.call_args_list[5].kwargs["base"] == "next-2026.4"
+
+    def test_create_pull_request_fallback_finds_fork_pr(self, bp_module, make_pr, make_repo, branch_repo):
+        """'A pull request already exists' reuses the open PR from the branch repo."""
+        repo = _repo(make_repo)
+        repo.create_pull.side_effect = bp_module.GithubException(
+            422, {"message": "A pull request already exists"}, None)
+        fork_pr = self._fork_pr(make_pr, 17)
+        repo.get_pulls.side_effect = [[], [], [fork_pr]]
+        pr = make_pr(number=10, labels=[])
+
+        result = bp_module.create_pull_request(repo, "backport/10/to-2026.4", "branch-2026.4", pr,
+                                               "[Backport 2026.4] Fix", ["abc123"])
+
+        assert result is fork_pr
+        fork_pr.edit.assert_called()
+
+    def test_other_repos_are_not_affected(self, bp_module, make_repo, branch_repo):
+        """Submodule repos keep their branches in the repo itself."""
+        token = bp_module.github_token
+        seastar = make_repo(full_name="scylladb/scylla-seastar", name="scylla-seastar")
+        seastar.owner = MagicMock()
+        seastar.owner.login = "scylladb"
+        assert bp_module.backport_branch_repo(seastar) is None
+        assert bp_module.backport_push_url(seastar) == \
+            f"https://x-access-token:{token}@github.com/scylladb/scylla-seastar.git"
+        seastar.create_pull.return_value = MagicMock()
+        bp_module.create_backport_pull(seastar, "backport/10/to-2026.4", base="branch-2026.4", title="t", body="b")
+        assert "head_repo" not in seastar.create_pull.call_args.kwargs
+
+    def test_branch_repo_without_app_skips_bot_fork(self, bp_module, make_repo, monkeypatch):
+        """branch_repo works with a gh_token too: no scylladbbot fork is needed."""
+        monkeypatch.setenv("GITHUB_REPOSITORY", "scylladb/scylla-pkg")
+        with patch.object(bp_module, "SAME_REPO_BRANCHES", False), \
+             patch.object(bp_module, "BRANCH_REPO", "scylla-pkg-backports"):
+            repo = _repo(make_repo)
+            assert bp_module.backport_head_owner(repo) == "scylladb"
+            assert bp_module.backport_push_url(repo).endswith("@github.com/scylladb/scylla-pkg-backports.git")
