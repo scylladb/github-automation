@@ -8,9 +8,10 @@ on:
         required: true
         type: string
       base_branch:
-        description: 'Base branch reference'
-        required: true
+        description: 'Base branch reference. Required, except with read_pr_from_api, which reads it from the PR'
+        required: false
         type: string
+        default: ''
       commits:
         description: 'Commit range for push events (before..after)'
         required: false
@@ -41,6 +42,18 @@ on:
         required: false
         type: string
         default: ''
+      read_pr_from_api:
+        description: >-
+          For labeled, chain and closed: read the PR given by pull_request_number from the
+          GitHub API instead of from the pull_request event payload, for a caller that does
+          not run on pull_request_target (e.g. workflow_run on a pull_request recorder).
+          base_branch, head_commit, pr_state and pr_body are then read from the PR and
+          ignored as inputs, and a labeled event is skipped unless the PR has label_name.
+          On a workflow_run event, the event is skipped unless the PR's head repo and
+          branch are the run's.
+        required: false
+        type: boolean
+        default: false
       same_repo_branches:
         description: >-
           Push backport/<pr>/to-<version> branches to the calling repo instead of the
@@ -125,6 +138,8 @@ jobs:
       queue: max
     outputs:
       backport_performed: ${{ steps.set_backport_performed.outputs.backport_performed }}
+      # The label of a labeled event, as checked against the PR with read_pr_from_api
+      label_name: ${{ steps.pr.outputs.label_name }}
     env:
       HAS_APP: ${{ secrets.app_client_id != '' && secrets.app_private_key != '' }}
       # The App token can't push to the scylladbbot fork, so the App implies same-repo branches
@@ -140,7 +155,19 @@ jobs:
           HAS_JIRA: ${{ secrets.jira_auth != '' }}
           EVENT_TYPE: ${{ inputs.event_type }}
           SUBMODULE_REPOS: ${{ inputs.submodule_repositories }}
+          BASE_BRANCH: ${{ inputs.base_branch }}
+          READ_PR_FROM_API: ${{ inputs.read_pr_from_api && inputs.event_type != 'push' }}
+          PR_NUMBER: ${{ inputs.pull_request_number }}
         run: |
+          if [[ "$READ_PR_FROM_API" == "true" ]]; then
+            if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+              echo "::error::read_pr_from_api needs pull_request_number."
+              exit 1
+            fi
+          elif [[ -z "$BASE_BRANCH" ]]; then
+            echo "::error::No base_branch: it is required for event_type $EVENT_TYPE without read_pr_from_api."
+            exit 1
+          fi
           if [[ "$HAS_JIRA" != "true" ]]; then
             echo "::error::No jira_auth secret: it is required for event_type $EVENT_TYPE."
             exit 1
@@ -177,7 +204,79 @@ jobs:
           echo "base_branch: ${{ inputs.base_branch }}"
           echo "commits: ${{ inputs.commits }}"
           echo "pull_request_number: ${{ inputs.pull_request_number }}"
-          
+
+      - name: Read the PR
+        id: pr
+        if: inputs.event_type == 'labeled' || inputs.event_type == 'chain'
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token || secrets.gh_token }}
+          READ_PR_FROM_API: ${{ inputs.read_pr_from_api }}
+          EVENT_TYPE: ${{ inputs.event_type }}
+          PR_NUMBER: ${{ inputs.pull_request_number }}
+          BASE_BRANCH: ${{ inputs.base_branch }}
+          HEAD_COMMIT: ${{ inputs.head_commit }}
+          LABEL_NAME: ${{ inputs.label_name }}
+          PR_STATE: ${{ inputs.pr_state }}
+          PR_BODY: ${{ inputs.pr_body }}
+          # On a workflow_run caller, the PR must be the one the recorder run was for
+          RUN_HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          RUN_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          # A fork PR can change its recorder and name any PR, so on a workflow_run event the
+          # PR's head repo and branch must be the run's. The commit may differ (a push since
+          # the event). When the PR's head repo was deleted (even after the run, which then
+          # still names it) there is no repo to compare, so the commit must match instead.
+          run_head_matches() {  # <PR json>
+            [[ "$GITHUB_EVENT_NAME" != "workflow_run" ]] && return 0
+            local repo
+            repo=$(jq -r '.head.repo.full_name // ""' <<< "$1")
+            [[ "$(jq -r .head.ref <<< "$1")" == "$RUN_HEAD_BRANCH" ]] || return 1
+            if [[ -n "$repo" ]]; then
+              [[ "$repo" == "$RUN_HEAD_REPO" ]]
+            else
+              [[ "$(jq -r .head.sha <<< "$1")" == "$RUN_HEAD_SHA" ]]
+            fi
+          }
+          # Without read_pr_from_api the caller passes these from the pull_request event
+          # payload. With it, they are read from the PR, and the label (which may come from
+          # an untrusted recorder artifact) is used only if the PR has it.
+          MERGED=""
+          if [[ "$READ_PR_FROM_API" == "true" ]]; then
+            if ! pr=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}"); then
+              echo "::error::Could not read PR #${PR_NUMBER} from the GitHub API."
+              exit 1
+            fi
+            BASE_BRANCH="refs/heads/$(jq -r .base.ref <<< "$pr")"
+            # The PR base commit, as every pull_request_target caller passes
+            HEAD_COMMIT=$(jq -r .base.sha <<< "$pr")
+            PR_STATE=$(jq -r .state <<< "$pr")
+            PR_BODY=$(jq -r '.body // ""' <<< "$pr")
+            MERGED=$(jq -r .merged <<< "$pr")
+            if ! run_head_matches "$pr"; then
+              # No label and not merged: no labeled or chain step runs
+              echo "PR #${PR_NUMBER} is not the PR the recorder run was for: ignoring the event."
+              LABEL_NAME=""
+              MERGED="false"
+            elif [[ "$EVENT_TYPE" == "labeled" ]] \
+                && ! jq -e --arg l "$LABEL_NAME" 'any(.labels[]; .name == $l)' <<< "$pr" > /dev/null; then
+              echo "PR #${PR_NUMBER} does not have the label '${LABEL_NAME}' (or none was given): ignoring the label event."
+              LABEL_NAME=""
+            fi
+          fi
+          delim="EOF_$(openssl rand -hex 16)"
+          {
+            echo "base_branch=${BASE_BRANCH}"
+            echo "head_commit=${HEAD_COMMIT}"
+            echo "label_name=${LABEL_NAME}"
+            echo "pr_state=${PR_STATE}"
+            # Empty without read_pr_from_api: chain callers only call for a merged PR
+            echo "merged=${MERGED}"
+            echo "pr_body<<${delim}"
+            printf '%s\n' "$PR_BODY"
+            echo "${delim}"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Checkout shared automation repository
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
@@ -280,8 +379,9 @@ jobs:
       - name: Check if label matches backport pattern
         id: check_label
         if: inputs.event_type == 'labeled'
+        env:
+          label_name: ${{ steps.pr.outputs.label_name }}
         run: |
-          label_name="${{ inputs.label_name }}"
           # Match backport/X.Y, backport/manager-X.Y, or backport/perf-v<N> patterns
           if [[ "$label_name" =~ ^backport/(manager-[0-9]+\.[0-9]+|perf-v[0-9]+|[0-9]+\.[0-9]+)$ ]]; then
             echo "Label matches backport pattern."
@@ -292,31 +392,33 @@ jobs:
           fi
           
       - name: Wait for additional labels (debounce)
-        if: inputs.event_type == 'labeled' && steps.check_label.outputs.backport_label == 'true' && inputs.pr_state == 'closed'
+        if: inputs.event_type == 'labeled' && steps.check_label.outputs.backport_label == 'true' && steps.pr.outputs.pr_state == 'closed'
         run: |
           echo "Waiting 30 seconds for additional labels to be added..."
           sleep 30
           
       - name: Run auto-backport-jira.py when label was added
-        if: inputs.event_type == 'labeled' && steps.check_label.outputs.backport_label == 'true' && inputs.pr_state == 'closed'
+        if: inputs.event_type == 'labeled' && steps.check_label.outputs.backport_label == 'true' && steps.pr.outputs.pr_state == 'closed'
         working-directory: automation
         env:
           GITHUB_TOKEN: ${{ steps.app_token.outputs.token || secrets.gh_token }}
           JIRA_AUTH: ${{ secrets.jira_auth }}
-
+          BASE_BRANCH: ${{ steps.pr.outputs.base_branch }}
+          HEAD_COMMIT: ${{ steps.pr.outputs.head_commit }}
+          LABEL_NAME: ${{ steps.pr.outputs.label_name }}
         run: |
           python .github/scripts/auto-backport-jira.py \
             --repo "${{ github.repository }}" \
-            --base-branch "${{ inputs.base_branch }}" \
+            --base-branch "$BASE_BRANCH" \
             --pull-request "${{ inputs.pull_request_number }}" \
-            --head-commit "${{ inputs.head_commit }}" \
-            --label "${{ inputs.label_name }}"
+            --head-commit "$HEAD_COMMIT" \
+            --label "$LABEL_NAME"
             
       - name: Check if this is a backport PR
         id: check_backport
-        if: inputs.event_type == 'chain'
+        if: inputs.event_type == 'chain' && steps.pr.outputs.merged != 'false'
         env:
-          PR_BODY: ${{ inputs.pr_body }}
+          PR_BODY: ${{ steps.pr.outputs.pr_body }}
         run: |
           # Check if this is a backport PR. Body may use either the new format
           # ("backport of PR ...") or the old format ("Parent PR: #1234") --
@@ -333,10 +435,11 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ steps.app_token.outputs.token || secrets.gh_token }}
           JIRA_AUTH: ${{ secrets.jira_auth }}
+          BASE_BRANCH: ${{ steps.pr.outputs.base_branch }}
         run: |
           python .github/scripts/auto-backport-jira.py \
             --repo "${{ github.repository }}" \
-            --base-branch "${{ inputs.base_branch }}" \
+            --base-branch "$BASE_BRANCH" \
             --chain-backport \
             --merged-pr "${{ inputs.pull_request_number }}"
 
@@ -344,7 +447,7 @@ jobs:
         id: check_conflicts
         if: >-
           inputs.event_type == 'push'
-          || (inputs.event_type == 'labeled' && inputs.label_name == 'conflicts')
+          || (inputs.event_type == 'labeled' && steps.pr.outputs.label_name == 'conflicts')
         env:
           GH_TOKEN: ${{ steps.app_token.outputs.token || secrets.gh_token }}
         run: |
@@ -382,7 +485,7 @@ jobs:
           if [[ "${{ steps.check_conflicts.outputs.has_conflicts }}" == "true" ]]; then
             echo "backport_performed=true" >> $GITHUB_OUTPUT
           elif [[ "${{ inputs.event_type }}" == "labeled" && "${{ steps.check_label.outputs.backport_label }}" == "true" \
-            && "${{ inputs.pr_state }}" == "closed" ]]; then
+            && "${{ steps.pr.outputs.pr_state }}" == "closed" ]]; then
             echo "backport_performed=true" >> $GITHUB_OUTPUT
           elif [[ "${{ inputs.event_type }}" == "chain" && "${{ steps.check_backport.outputs.is_backport_pr }}" == "true" ]]; then
             echo "backport_performed=true" >> $GITHUB_OUTPUT
@@ -464,7 +567,7 @@ jobs:
           ANTHROPIC_AUTH_TOKEN: ${{ secrets.anthropic_auth_token }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.claude_code_oauth_token }}
           EVENT_TYPE: ${{ inputs.event_type }}
-          LABEL_NAME: ${{ inputs.label_name }}
+          LABEL_NAME: ${{ needs.backport.outputs.label_name }}
           TRIGGER_PR: ${{ inputs.pull_request_number }}
         run: |
           # Retry wrapper for gh CLI commands to handle transient GitHub API failures
@@ -682,12 +785,14 @@ jobs:
     # merged or not. Auto-delete on merge skips closed PRs and branches in the
     # branch repo, and the rulesets block deleting backport/* branches for
     # anyone but the bypass actors.
+    # With read_pr_from_api the PR is read in the step below, which repeats these checks
     if: >-
       inputs.event_type == 'closed'
-      && (github.event.pull_request.head.repo.full_name == github.repository
-          || (inputs.branch_repo != ''
-              && github.event.pull_request.head.repo.full_name == format('{0}/{1}', github.repository_owner, inputs.branch_repo)))
-      && startsWith(github.event.pull_request.head.ref, 'backport/')
+      && (inputs.read_pr_from_api
+          || ((github.event.pull_request.head.repo.full_name == github.repository
+               || (inputs.branch_repo != ''
+                   && github.event.pull_request.head.repo.full_name == format('{0}/{1}', github.repository_owner, inputs.branch_repo)))
+              && startsWith(github.event.pull_request.head.ref, 'backport/')))
     runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions: {}
     env:
@@ -701,6 +806,8 @@ jobs:
           client-id: ${{ secrets.app_client_id }}
           private-key: ${{ secrets.app_private_key }}
           permission-contents: write
+          # Only to read the PR with read_pr_from_api; an empty value requests nothing
+          permission-pull-requests: ${{ inputs.read_pr_from_api && 'read' || '' }}
           owner: ${{ inputs.branch_repo != '' && github.repository_owner || '' }}
           repositories: >-
             ${{ inputs.branch_repo != ''
@@ -713,14 +820,82 @@ jobs:
           AUTHOR: ${{ github.event.pull_request.user.login }}
           BRANCH: ${{ github.event.pull_request.head.ref }}
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          READ_PR_FROM_API: ${{ inputs.read_pr_from_api }}
+          PR_NUMBER: ${{ inputs.pull_request_number }}
+          BRANCH_REPO: ${{ inputs.branch_repo }}
+          # On a workflow_run caller, the PR must be the one the recorder run was for
+          RUN_HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          RUN_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
+          # A fork PR can change its recorder and name any PR, so on a workflow_run event the
+          # PR's head repo and branch must be the run's. The commit may differ (a push since
+          # the event). When the PR's head repo was deleted (even after the run, which then
+          # still names it) there is no repo to compare, so the commit must match instead.
+          run_head_matches() {  # <PR json>
+            [[ "$GITHUB_EVENT_NAME" != "workflow_run" ]] && return 0
+            local repo
+            repo=$(jq -r '.head.repo.full_name // ""' <<< "$1")
+            [[ "$(jq -r .head.ref <<< "$1")" == "$RUN_HEAD_BRANCH" ]] || return 1
+            if [[ -n "$repo" ]]; then
+              [[ "$repo" == "$RUN_HEAD_REPO" ]]
+            else
+              [[ "$(jq -r .head.sha <<< "$1")" == "$RUN_HEAD_SHA" ]]
+            fi
+          }
           if [[ "$HAS_APP" != "true" ]]; then
-            echo "No GitHub App configured: leaving $BRANCH alone"
+            echo "No GitHub App configured: leaving ${BRANCH:-the branch of PR #$PR_NUMBER} alone"
             exit 0
+          fi
+          if [[ "$READ_PR_FROM_API" == "true" ]]; then
+            if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+              echo "::error::read_pr_from_api needs pull_request_number."
+              exit 1
+            fi
+            if ! pr=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}"); then
+              echo "::error::Could not read PR #${PR_NUMBER} from the GitHub API."
+              exit 1
+            fi
+            if ! run_head_matches "$pr"; then
+              echo "PR #${PR_NUMBER} is not the PR the recorder run was for: leaving its branch alone"
+              exit 0
+            fi
+            if [[ "$(jq -r .state <<< "$pr")" != "closed" ]]; then
+              echo "PR #${PR_NUMBER} is not closed: leaving its branch alone"
+              exit 0
+            fi
+            AUTHOR=$(jq -r '.user.login // ""' <<< "$pr")
+            BRANCH=$(jq -r .head.ref <<< "$pr")
+            HEAD_SHA=$(jq -r .head.sha <<< "$pr")
+            # null when the head repo was deleted
+            HEAD_REPO=$(jq -r '.head.repo.full_name // ""' <<< "$pr")
+            # The checks the job's if: makes on the event payload
+            # Repo names compare case-insensitively, as in the job's if:; the branch does not
+            if [[ "${HEAD_REPO,,}" != "${GITHUB_REPOSITORY,,}" \
+                  && ( -z "$BRANCH_REPO" || "${HEAD_REPO,,}" != "${GITHUB_REPOSITORY_OWNER,,}/${BRANCH_REPO,,}" ) ]] \
+                || [[ "$BRANCH" != backport/* ]]; then
+              echo "PR #${PR_NUMBER} is not a backport PR from this repo or its branch repo: leaving ${HEAD_REPO:-its head repo}:$BRANCH alone"
+              exit 0
+            fi
           fi
           if [[ "$AUTHOR" != "${APP_SLUG}[bot]" ]]; then
             echo "PR was opened by $AUTHOR, not ${APP_SLUG}[bot]: leaving $BRANCH alone"
             exit 0
+          fi
+          # backport/<pr>/to-<version> names are reused when a backport is redone, so a
+          # late (or replayed) closed event must not delete the branch of a newer PR.
+          if branch_sha=$(gh api "repos/$HEAD_REPO/git/ref/heads/$BRANCH" --jq .object.sha 2>&1); then
+            if [[ "$branch_sha" != "$HEAD_SHA" ]]; then
+              echo "$BRANCH is at $branch_sha, not at the closed PR's head $HEAD_SHA: leaving it alone"
+              exit 0
+            fi
+          elif grep -q 'HTTP 404' <<< "$branch_sha"; then
+            echo "$BRANCH is already gone"
+            exit 0
+          else
+            echo "$branch_sha"
+            exit 1
           fi
           # The app is a ruleset bypass actor, so it may delete backport/* branches.
           # 404, or 422 "Reference does not exist": already deleted (e.g. by

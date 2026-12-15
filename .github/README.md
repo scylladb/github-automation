@@ -169,6 +169,132 @@ Set `branch_repo` to the name of a fork of the caller's repo with the same owner
 - The GitHub App must be installed on the fork; the app tokens then cover it
 - Submodule backports in other repos are not affected
 
+### Callers Without `pull_request_target`
+GitHub blocks `pull_request_target` in public repos unless an Actions policy allows it. A repo can call `backport-with-jira.yaml` and `main_pr_events_jira_sync.yml` from `workflow_run` instead, on a `pull_request` recorder that runs with no permissions:
+- `main_pr_events_jira_sync.yml`: pass `pr_number`, plus `label` (labeled/unlabeled) and `requested_reviewer` (review_requested). The PR's title, body, merged and draft state and base branch are read from the API
+- `backport-with-jira.yaml`: pass `read_pr_from_api: true` and `pull_request_number` for `labeled`, `chain` and `closed`, plus `label_name` for `labeled`. `base_branch`, `head_commit`, `pr_state` and `pr_body` are read from the PR, so leave them out
+- The recorder's artifact is untrusted (a fork PR can change the recorder), so the PR number is used only when that PR's head repo and branch are the recorder run's (`workflow_run.head_repository`, `head_branch`); otherwise a fork PR could replay events for any other PR. `read-pr-event.yaml` reads the artifact and makes this check, and both workflows make it again on a `workflow_run` event. The commit may differ, so an event is kept when the PR was pushed to since; when the PR's head repo was deleted (even after the recorder ran), there is no repo to compare, so the commit (`head_sha`) must match instead (another fork pushing that exact commit to a branch of the same name matches too, and can only replay such checked events). A label event is skipped when the PR no longer matches it (a labeled event for a label the PR does not have, an unlabeled one for a label it has or never lost), a `closed` event when the PR is open, `opened`, `ready_for_review` and `review_requested` when it is not open, and `chain` when the PR is not merged. The author of a fork PR can still replay events for their own PR, e.g. a labeled event for a label it already has; the workflows are idempotent for that, at the cost of an extra run
+- A `pull_request` workflow runs from the PR merged into its base branch, so the recorder must exist on every branch PRs target, release branches (`branch-X.Y`, `next-X.Y`, ...) included. Without it, backport PRs into those branches record nothing: their `closed` event never continues a chained backport, and their Jira issues are not synced
+- The recorder runs on `pull_request`, so a fork PR whose author needs approval to run workflows records nothing until a maintainer approves its run: check the repo's "Approval for running fork pull request workflows" setting
+- The recorder's workflow name (`PR event`) and artifact (`pr-event`, one file per field: `number`, `action`, `label`, `requested_reviewer`) are the ones scylla-cluster-tests' `pr-event-record.yaml` uses. A repo that uses both needs one recorder whose `types:` cover both sets of actions; `read-pr-event.yaml` skips the actions it does not handle, and treats a missing `requested_reviewer` file as empty
+- GitHub runs no `pull_request` workflow for a PR with merge conflicts, nor for one whose head commit message has a skip directive (`[skip ci]` and the like), so the recorder records none of its events then; resolving the conflict or pushing again does not bring them back. `reconcile-merged-pr-jira.yaml` closes the Jira issues of merged PRs that the sync missed, for the repos it lists. Anything else (a backport label, a chained backport after a merge, a review request) is replayed by hand: run the caller's `workflow_dispatch` with the PR number, the action and the label or reviewer. `read-pr-event.yaml` takes the event from those inputs, and both workflows read the PR from the API as for a recorded event
+- Without these inputs both workflows read the event payload, as `pull_request_target` callers do
+
+```yaml
+# .github/workflows/pr-event-record.yaml
+name: PR event
+on:
+  pull_request:
+    types: [opened, edited, ready_for_review, review_requested, labeled, unlabeled, closed]
+permissions: {}
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          ACTION: ${{ github.event.action }}
+          LABEL: ${{ github.event.label.name }}
+          REVIEWER: ${{ github.event.requested_reviewer.login }}
+        run: |
+          mkdir pr-event
+          echo "$PR_NUMBER" > pr-event/number
+          echo "$ACTION" > pr-event/action
+          echo "$LABEL" > pr-event/label
+          echo "$REVIEWER" > pr-event/requested_reviewer
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: pr-event
+          path: pr-event/
+```
+
+```yaml
+# .github/workflows/pr-events.yaml
+name: Sync Jira and backports from PR events
+on:
+  workflow_run:
+    workflows: [PR event]
+    types: [completed]
+  # Replays an event the recorder missed (see above)
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        required: true
+      action:
+        required: true
+        type: choice
+        options: [opened, edited, ready_for_review, review_requested, labeled, unlabeled, closed]
+      label:
+        description: 'For labeled/unlabeled: the label'
+        default: ''
+      requested_reviewer:
+        description: 'For review_requested: the reviewer'
+        default: ''
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+jobs:
+  event:
+    uses: scylladb/github-automation/.github/workflows/read-pr-event.yaml@main
+    permissions:
+      actions: read
+      pull-requests: read
+
+  jira-sync:
+    needs: event
+    if: needs.event.outputs.pr_number != ''
+    uses: scylladb/github-automation/.github/workflows/main_pr_events_jira_sync.yml@main
+    with:
+      caller_action: ${{ needs.event.outputs.action }}
+      pr_number: ${{ needs.event.outputs.pr_number }}
+      label: ${{ needs.event.outputs.label }}
+      requested_reviewer: ${{ needs.event.outputs.requested_reviewer }}
+    secrets:
+      caller_jira_auth: ${{ secrets.USER_AND_KEY_FOR_JIRA_AUTOMATION }}
+
+  backport-on-label:
+    needs: event
+    # 'conflicts' starts the AI conflict resolver for that backport PR
+    if: >-
+      needs.event.outputs.action == 'labeled'
+      && (startsWith(needs.event.outputs.label, 'backport/') || needs.event.outputs.label == 'conflicts')
+    uses: scylladb/github-automation/.github/workflows/backport-with-jira.yaml@main
+    with:
+      event_type: 'labeled'
+      read_pr_from_api: true
+      pull_request_number: ${{ fromJSON(needs.event.outputs.pr_number) }}
+      label_name: ${{ needs.event.outputs.label }}
+    secrets:
+      gh_token: ${{ secrets.AUTO_BACKPORT_TOKEN }}
+      jira_auth: ${{ secrets.USER_AND_KEY_FOR_JIRA_AUTOMATION }}
+      # For the AI conflict resolver: Docker Hub, plus claude_code_oauth_token
+      # or both anthropic_base_url and anthropic_auth_token
+      dockerhub_username: ${{ secrets.DOCKERHUB_USERNAME }}
+      dockerhub_token: ${{ secrets.DOCKERHUB_TOKEN }}
+      anthropic_base_url: ${{ secrets.ANTHROPIC_BASE_URL }}
+      anthropic_auth_token: ${{ secrets.ANTHROPIC_AUTH_TOKEN }}
+
+  backport-chain:
+    needs: event
+    if: needs.event.outputs.action == 'closed'
+    uses: scylladb/github-automation/.github/workflows/backport-with-jira.yaml@main
+    with:
+      event_type: 'chain'
+      read_pr_from_api: true
+      pull_request_number: ${{ fromJSON(needs.event.outputs.pr_number) }}
+    secrets:
+      gh_token: ${{ secrets.AUTO_BACKPORT_TOKEN }}
+      jira_auth: ${{ secrets.USER_AND_KEY_FOR_JIRA_AUTOMATION }}
+      # For the AI conflict resolver: Docker Hub, plus claude_code_oauth_token
+      # or both anthropic_base_url and anthropic_auth_token
+      dockerhub_username: ${{ secrets.DOCKERHUB_USERNAME }}
+      dockerhub_token: ${{ secrets.DOCKERHUB_TOKEN }}
+      anthropic_base_url: ${{ secrets.ANTHROPIC_BASE_URL }}
+      anthropic_auth_token: ${{ secrets.ANTHROPIC_AUTH_TOKEN }}
+```
+A `closed` cleanup job is the same as `backport-chain` with `event_type: 'closed'`, and needs only the GitHub App secrets (`app_client_id`, `app_private_key`).
+
 ## Example Workflows
 
 ### Example 1: Standard Chained Backport

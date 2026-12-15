@@ -35,6 +35,7 @@ from jira_sync_modules import (
     enforce_backport_fixes_on_body_change,
     get_sync_failures,
     get_pr_is_draft,
+    get_last_label_action,
     BACKPORT_LABEL_RE,
 )
 
@@ -1041,6 +1042,117 @@ def _resolve_action(raw_action: str) -> str:
     return raw_action
 
 
+def _run_head_matches(pr: dict) -> bool:
+    """Whether the PR is the one the workflow_run event's recorder run was for.
+
+    A fork PR can change its recorder and name any PR, so on a workflow_run
+    event the PR's head repo and branch must be the run's (RUN_HEAD_REPO,
+    RUN_HEAD_BRANCH). The commit may differ: the PR may have been pushed to
+    since, and only its number is used. When the PR's head repo was deleted
+    (even after the run, which then still names it), there is no repo to
+    compare, so the commit (RUN_HEAD_SHA) must match instead. Any other event
+    (e.g. workflow_dispatch) is trusted as is.
+    """
+    if os.environ.get("RUN_EVENT_NAME", "") != "workflow_run":
+        return True
+    head = pr.get("head") if isinstance(pr.get("head"), dict) else {}
+    repo = head.get("repo") if isinstance(head.get("repo"), dict) else {}
+    pr_repo = repo.get("full_name") or ""
+    if (head.get("ref") or "") != os.environ.get("RUN_HEAD_BRANCH", ""):
+        return False
+    if pr_repo:
+        return pr_repo == os.environ.get("RUN_HEAD_REPO", "")
+    return (head.get("sha") or "") == os.environ.get("RUN_HEAD_SHA", "")
+
+
+def _load_pr_from_api(action: str) -> bool:
+    """Fill the PR_* env vars from the GitHub API when API_PR_NUMBER is set (RELENG-1292).
+
+    A caller that does not run on a pull_request_target event (e.g. workflow_run
+    on a pull_request recorder) has no PR in the event payload, so it passes the
+    PR number, and the label or reviewer the event was about, as inputs. Those
+    come from an untrusted recorder, so only the number is taken as is: the
+    title, body, merged and draft state and base branch are read from the PR,
+    and a label event is skipped when the PR no longer matches it: a labeled
+    event for a label the PR does not have, or an unlabeled event for a label
+    the PR still has or that was never removed from it (the PR's last event
+    for that label must be "unlabeled"). A closed event is skipped for an open
+    PR, and an opened, ready_for_review or review_requested event for a PR
+    that is not open. On a workflow_run event, the event is also skipped when
+    the PR is not the one the recorder run was for (see _run_head_matches).
+
+    Returns False when the event must be skipped. Without API_PR_NUMBER, the
+    env vars from the event payload are kept and this returns True.
+    """
+    number_str = os.environ.get("API_PR_NUMBER", "").strip()
+    if not number_str:
+        return True
+    # isascii: str.isdigit also accepts digits such as "\u00b2" that int() rejects
+    if not (number_str.isascii() and number_str.isdigit()) or int(number_str) <= 0:
+        print(f"Error: pr_number '{number_str}' is not a positive integer.")
+        sys.exit(1)
+    pr_number = int(number_str)
+    owner_repo = os.environ.get("OWNER_REPO", "")
+    gh_token = os.environ.get("GITHUB_TOKEN", "")
+    pr = fetch_pr(owner_repo, pr_number, gh_token) if owner_repo and gh_token else None
+    if pr is None:
+        print(f"Error: could not read PR #{pr_number} of {owner_repo!r} from the GitHub API.")
+        sys.exit(1)
+
+    if not _run_head_matches(pr):
+        print(f"PR #{pr_number} is not the PR the recorder run was for: skipping the event.")
+        return False
+
+    label = os.environ.get("API_LABEL", "")
+    pr_labels = {lbl.get("name") for lbl in pr.get("labels") or [] if isinstance(lbl, dict)}
+    if action in ("manage_labeled_gh_event", "manage_unlabeled_gh_event"):
+        if not label:
+            print(f"No label given for the {action} event of PR #{pr_number}: skipping it.")
+            return False
+        if action == "manage_labeled_gh_event" and label not in pr_labels:
+            print(f"PR #{pr_number} does not have the label {label!r} (anymore): skipping the labeled event.")
+            return False
+        if action == "manage_unlabeled_gh_event":
+            if label in pr_labels:
+                print(f"PR #{pr_number} still has the label {label!r}: skipping the unlabeled event.")
+                return False
+            last = get_last_label_action(owner_repo, pr_number, label, gh_token)
+            if last is None:
+                print(f"Error: could not check that the label {label!r} was removed from PR #{pr_number}.")
+                sys.exit(1)
+            if last != "unlabeled":
+                print(f"The label {label!r} was never removed from PR #{pr_number}: skipping the unlabeled event.")
+                return False
+    if action == "manage_closed_gh_event" and pr.get("state") != "closed":
+        print(f"PR #{pr_number} is {pr.get('state')!r}, not closed: skipping the closed event.")
+        return False
+    # opened, ready_for_review and review_requested only fire on an open PR. For a
+    # closed one the event is stale or forged, and would move a Merged/Done issue
+    # back to In Progress / In Review. 'edited' also fires on closed PRs, so it is kept.
+    # The handler name, accepted as --action too, cannot tell the two apart: guard it.
+    is_opened = (action == "manage_opened_gh_event"
+                 and os.environ.get("CALLER_ACTION", "") in ("opened", "manage_opened_gh_event"))
+    if (is_opened or action == "manage_review_gh_event") and pr.get("state") != "open":
+        print(f"PR #{pr_number} is {pr.get('state')!r}, not open: skipping the {action} event.")
+        return False
+
+    base = pr.get("base")
+    os.environ.update({
+        "PR_NUMBER": str(pr_number),
+        "PR_TITLE": pr.get("title") or "",
+        "PR_BODY": pr.get("body") or "",
+        "PR_MERGED": "true" if pr.get("merged") is True else "false",
+        "PR_DRAFT": "true" if pr.get("draft") is True else "false",
+        "TRIGGERING_LABEL": label,
+        "REMOVED_LABEL": label,
+        "REQUESTED_REVIEWER": os.environ.get("API_REQUESTED_REVIEWER", ""),
+        # Set by the runner only for pull_request(_target) events (see _run_manage_closed_gh_event)
+        "GITHUB_BASE_REF": (base.get("ref") or "") if isinstance(base, dict) else "",
+    })
+    print(f"Read PR #{pr_number} from the GitHub API (pr_number input).")
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser(
         description='Jira sync logic for GitHub Actions workflows'
@@ -1061,6 +1173,9 @@ def main():
         valid = ', '.join(list(ACTION_DISPATCH.keys()) + list(EVENT_ACTION_MAP.keys()))
         print(f"Error: Unknown action '{args.action}'. Valid values: {valid}")
         sys.exit(1)
+
+    if not _load_pr_from_api(action):
+        return 0
 
     handler()
 
