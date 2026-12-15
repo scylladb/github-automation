@@ -1058,6 +1058,41 @@ def fetch_pr(owner_repo: str, pr_number: int, gh_token: str) -> dict | None:
     return _fetch_pr(owner_repo, pr_number, gh_token)
 
 
+# Bound on the issue-event pages get_last_label_action reads (100 events each).
+_LABEL_EVENT_MAX_PAGES = 20
+
+
+def get_last_label_action(owner_repo: str, pr_number: int, label: str, gh_token: str) -> str | None:
+    """Return the last "labeled" / "unlabeled" event of *label* on the PR (RELENG-1292).
+
+    Reads ``GET /repos/{owner_repo}/issues/{pr_number}/events``, oldest first.
+    Returns "" when the PR has no event for *label*, and None, after printing
+    the reason, when a page can't be read or the PR has more events than the
+    pages read, so the caller can fail closed.
+    """
+    last = ""
+    for page in range(1, _LABEL_EVENT_MAX_PAGES + 1):
+        url = (f"https://api.github.com/repos/{owner_repo}/issues/{pr_number}/events"
+               f"?per_page=100&page={page}")
+        try:
+            code, body = _gh_api("GET", url, gh_token, timeout=_PR_LOOKUP_TIMEOUT)
+            events = json.loads(body) if code == 200 else None
+            reason = f"HTTP {code}" if code != 200 else "the response is not a JSON list"
+        except (OSError, ValueError) as exc:  # URLError/TimeoutError are OSError; JSONDecodeError a ValueError
+            events, reason = None, str(exc)
+        if not isinstance(events, list):
+            print(f"Warning: could not read the events of PR #{pr_number} (page {page}: {reason}).")
+            return None
+        for event in events:
+            if (isinstance(event, dict) and event.get("event") in ("labeled", "unlabeled")
+                    and (event.get("label") or {}).get("name") == label):
+                last = event["event"]
+        if len(events) < 100:
+            return last
+    print(f"Warning: PR #{pr_number} has more than {_LABEL_EVENT_MAX_PAGES * 100} events; not reading further.")
+    return None
+
+
 def get_pr_base_ref(owner_repo: str, pr_number: int, gh_token: str, pr: object = _PR_NOT_READ) -> str:
     """Return the PR's base branch from the GitHub API, or "" if it can't be read (PM-365).
 

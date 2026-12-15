@@ -1,5 +1,4 @@
 name: Sync Jira from PR Events
-
 on:
   workflow_call:
     inputs:
@@ -10,10 +9,32 @@ on:
           The Python script maps this to the correct orchestrator function.
         required: true
         type: string
+      pr_number:
+        description: >
+          Read the PR with this number from the GitHub API instead of from the
+          pull_request event payload. Set it when the caller does not run on a
+          pull_request_target event, e.g. a workflow_run caller of a
+          pull_request recorder (see README.md). Empty (the default): read the
+          PR from the event payload. On a workflow_run event, the event is
+          skipped unless the PR's head repo and branch are the run's.
+        required: false
+        type: string
+        default: ''
+      label:
+        description: >
+          With pr_number: the label added (caller_action labeled) or removed
+          (unlabeled). The event is skipped if the PR's labels no longer match.
+        required: false
+        type: string
+        default: ''
+      requested_reviewer:
+        description: 'With pr_number: the reviewer requested (caller_action review_requested).'
+        required: false
+        type: string
+        default: ''
     secrets:
       caller_jira_auth:
         required: true
-
 jobs:
   jira-sync:
     name: "Jira Sync - ${{ inputs.caller_action }}"
@@ -31,9 +52,9 @@ jobs:
           # pinned SHA also pins the sync logic (RELENG-1033). Falls back to main
           # if the runner does not provide job.workflow_sha.
           ref: ${{ job.workflow_sha || 'main' }}
-
       - name: Run Jira sync orchestrator
         env:
+          CALLER_ACTION_INPUT: ${{ inputs.caller_action }}
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_BODY: ${{ github.event.pull_request.body }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -43,6 +64,16 @@ jobs:
           REQUESTED_REVIEWER: ${{ github.event.requested_reviewer.login }}
           PR_MERGED: ${{ github.event.pull_request.merged }}
           PR_DRAFT: ${{ github.event.pull_request.draft }}
+          # API mode (pr_number set): the script reads the PR from the API and
+          # replaces the PR_* values above with it.
+          API_PR_NUMBER: ${{ inputs.pr_number }}
+          API_LABEL: ${{ inputs.label }}
+          API_REQUESTED_REVIEWER: ${{ inputs.requested_reviewer }}
+          # On a workflow_run caller, the PR must be the one the recorder run was for
+          RUN_EVENT_NAME: ${{ github.event_name }}
+          RUN_HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          RUN_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           GITHUB_TOKEN: ${{ github.token }}
           JIRA_AUTH: ${{ secrets.caller_jira_auth }}
-        run: python3 scripts/jira_sync_logic.py --action ${{ inputs.caller_action }}
+        run: python3 scripts/jira_sync_logic.py --action "$CALLER_ACTION_INPUT"
