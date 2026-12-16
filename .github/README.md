@@ -434,7 +434,7 @@ jobs:
       base_branch: ${{ github.event_name == 'push' && github.ref || format('refs/heads/{0}', github.event.pull_request.base.ref) }}
       commits: ${{ github.event_name == 'push' && format('{0}..{1}', github.event.before, github.event.after) || '' }}
       pull_request_number: ${{ github.event.pull_request.number || 0 }}
-      head_commit: ${{ github.event.pull_request.head.sha || '' }}
+      head_commit: ${{ github.event.pull_request.base.sha || '' }}
       label_name: ${{ github.event.label.name || '' }}
       pr_state: ${{ github.event.pull_request.state || '' }}
       pr_body: ${{ github.event.pull_request.body || '' }}
