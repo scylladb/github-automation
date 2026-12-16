@@ -23,7 +23,7 @@ on:
         type: number
         default: 0
       head_commit:
-        description: 'HEAD commit for labeled events'
+        description: "For labeled events: the PR's base commit (pull_request.base.sha), where the search for its promoted commits starts"
         required: false
         type: string
         default: ''
