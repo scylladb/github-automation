@@ -62,9 +62,9 @@ BOT_LOGINS = {FORK_OWNER} | ({os.environ["BACKPORT_BOT_LOGIN"]} if os.environ.ge
 
 
 def backport_branch_repo(repo) -> Optional[str]:
-    """Name of the same-owner repo the branches of repo are pushed to, if one is set."""
+    """Full name ('owner/repo') of the same-owner repo the branches of repo are pushed to, if one is set."""
     if BRANCH_REPO and repo.full_name == os.environ.get("GITHUB_REPOSITORY"):
-        return BRANCH_REPO
+        return f'{repo.owner.login}/{BRANCH_REPO}'
     return None
 
 
@@ -87,7 +87,7 @@ def backport_push_url(repo) -> str:
     """Authenticated URL the backport branch is pushed to."""
     branch_repo = backport_branch_repo(repo)
     if branch_repo:
-        return f'https://x-access-token:{github_token}@github.com/{repo.owner.login}/{branch_repo}.git'
+        return f'https://x-access-token:{github_token}@github.com/{branch_repo}.git'
     if SAME_REPO_BRANCHES:
         return backport_clone_url(repo)
     return f'https://{FORK_OWNER}:{github_token}@github.com/{FORK_OWNER}/{repo.name}.git'
@@ -108,7 +108,8 @@ def backport_heads(repo, branch: str) -> List[str]:
 def create_backport_pull(repo, branch: str, **kwargs):
     """Open the backport PR for branch, from the branch repo when one is set.
 
-    A PR from a fork with the same owner needs head_repo: 'owner:branch' alone
+    A PR from a fork with the same owner needs head_repo, as 'owner/repo' (a
+    bare repo name is rejected as an invalid head): 'owner:branch' alone
     would name the branch in repo itself.
     """
     branch_repo = backport_branch_repo(repo)
@@ -130,14 +131,13 @@ def find_backport_pulls(repo, branch: str, base: str, state: str = 'open', **kwa
         yield from repo.get_pulls(state=state, head=head, **kwargs)
     branch_repo = backport_branch_repo(repo)
     if branch_repo:
-        head_repo = f'{repo.owner.login}/{branch_repo}'
         source = re.match(r'backport/(\d+)/', branch)
         oldest = int(source.group(1)) if source else 0
         newest_first = {**kwargs, 'sort': 'created', 'direction': 'desc'}
         for pull in repo.get_pulls(state=state, base=base, **newest_first):
             if pull.number <= oldest:
                 break
-            if pull.head.ref == branch and pull.head.repo and pull.head.repo.full_name == head_repo:
+            if pull.head.ref == branch and pull.head.repo and pull.head.repo.full_name == branch_repo:
                 yield pull
 
 

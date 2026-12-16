@@ -187,7 +187,7 @@ class TestBranchRepoMode:
 
         kwargs = repo.create_pull.call_args.kwargs
         assert kwargs["head"] == "scylladb:backport/10/to-2026.4"
-        assert kwargs["head_repo"] == "scylla-pkg-backports"
+        assert kwargs["head_repo"] == "scylladb/scylla-pkg-backports"
 
     def test_pushes_to_branch_repo(self, bp_module, make_pr, make_repo, make_commit, branch_repo):
         clone_url, push_args = TestBackportPush()._run_backport(bp_module, _repo(make_repo), make_pr, make_commit)
