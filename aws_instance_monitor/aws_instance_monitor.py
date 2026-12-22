@@ -65,11 +65,7 @@ def main():
             for instance in reservation['Instances']:
                 tags = {tag['Key']: tag['Value'] for tag in instance.get('Tags', [])}
                 instance_name = tags.get('Name', 'N/A')
-                
-                # Ignore specific instances that should always be running
-                if instance_name in ['build-status-monitor', 'prometheus-grafana-server']:
-                    continue
-                
+
                 # Calculate uptime
                 launch_time = instance['LaunchTime']
                 uptime_delta = datetime.now(timezone.utc) - launch_time
