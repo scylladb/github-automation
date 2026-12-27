@@ -109,7 +109,7 @@ jobs:
             project_resp=$(curl -sS --fail \
               --user "$JIRA_AUTH" \
               -H "Accept: application/json" \
-              "https://scylladb.atlassian.net/rest/api/3/project/search?maxResults=1000")
+              "https://api.atlassian.com/ex/jira/440509d8-b7c6-4d6f-90cd-6912671b050c/rest/api/3/project/search?maxResults=1000")
 
             echo "$project_resp" | jq -r '.values[].key' | sort -u > jira_project_keys.txt
 

@@ -31,7 +31,7 @@ jobs:
       labels_csv: ${{ steps.fetch.outputs.labels_csv }}
 
     env:
-      JIRA_BASE_URL: https://scylladb.atlassian.net
+      JIRA_BASE_URL: https://api.atlassian.com/ex/jira/440509d8-b7c6-4d6f-90cd-6912671b050c
       SCYLLA_COMPONENTS_FIELD: customfield_10321
       START_DATE_FIELD: customfield_10015
       DUE_DATE_FIELD: duedate

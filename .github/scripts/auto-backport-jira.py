@@ -44,7 +44,9 @@ if ":" in JIRA_AUTH:
 else:
     JIRA_USER = None
     JIRA_API_TOKEN = None
-JIRA_BASE_URL = "https://scylladb.atlassian.net"
+JIRA_BASE_URL = "https://scylladb.atlassian.net"  # links only
+# REST calls: a service account's API token only works through this gateway, not the site URL
+JIRA_API_URL = "https://api.atlassian.com/ex/jira/440509d8-b7c6-4d6f-90cd-6912671b050c"
 
 
 # Where backport branches live. By default they are pushed to the scylladbbot fork and
@@ -499,7 +501,7 @@ def jira_api_request(method: str, endpoint: str, data: dict = None,
         logging.warning("Jira credentials not configured")
         return None
 
-    url = f"{JIRA_BASE_URL}/rest/{api_base}/{endpoint}"
+    url = f"{JIRA_API_URL}/rest/{api_base}/{endpoint}"
     auth_string = base64.b64encode(f"{JIRA_USER}:{JIRA_API_TOKEN}".encode()).decode()
     headers = {
         "Authorization": f"Basic {auth_string}",
