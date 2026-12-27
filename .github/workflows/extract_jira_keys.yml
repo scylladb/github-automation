@@ -27,15 +27,13 @@ jobs:
     steps:
       - id: save
         shell: bash
+        env:
+          PR_TITLE: ${{ inputs.pr_title }}
+          PR_BODY: ${{ inputs.pr_body }}
         run: |
-          # Save PR title/body into files (no env injection)
-          cat > pr_title.txt <<'EOF'
-          ${{ inputs.pr_title }}
-          EOF
-
-          cat > pr_body.txt <<'EOF'
-          ${{ inputs.pr_body }}
-          EOF
+          # Untrusted text: read it from env, never paste it into the script
+          printf '%s\n' "$PR_TITLE" > pr_title.txt
+          printf '%s\n' "$PR_BODY" > pr_body.txt
 
       - id: process
         shell: bash
