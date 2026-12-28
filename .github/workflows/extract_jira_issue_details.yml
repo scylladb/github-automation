@@ -41,8 +41,10 @@ jobs:
       - name: Validate input keys
         id: validate
         shell: bash
+        env:
+          KEYS_JSON: ${{ inputs.jira_keys_json }}
         run: |
-          keys='${{ inputs.jira_keys_json }}'
+          keys="$KEYS_JSON"
           if [ -z "$keys" ] || [ "$keys" = "[]" ] || [ "$keys" = '[""]' ] || [[ "$keys" == '["__NO_KEYS_FOUND__"]' ]]; then
             echo "empty_keys=true" >> "$GITHUB_OUTPUT"
           else

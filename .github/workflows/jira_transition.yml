@@ -29,10 +29,10 @@ jobs:
     steps:
       - name: Write CSV to file
         shell: bash
+        env:
+          DETAILS_CSV: ${{ inputs.details_csv }}
         run: |
-          cat > details.csv <<'CSV_EOF'
-          ${{ inputs.details_csv }}
-          CSV_EOF
+          printf '%s\n' "$DETAILS_CSV" > details.csv
           echo "Wrote details.csv"
           head -n 5 details.csv || true
 

@@ -20,14 +20,17 @@ jobs:
       JIRA_BASE_URL: https://scylladb.atlassian.net
       JIRA_AUTH: ${{ secrets.caller_jira_auth }}
       PROJECT_KEYS: ${{ inputs.jira_project_keys }}
+      MILESTONE_TITLE: ${{ github.event.milestone.title }}
+      MILESTONE_DESCRIPTION: ${{ github.event.milestone.description }}
+      MILESTONE_DUE_ON: ${{ github.event.milestone.due_on }}
 
     steps:
       - name: Debug milestone input
         run: |
-          echo "Projects:      '${{ inputs.jira_project_keys }}'"
-          echo "Title:         '${{ github.event.milestone.title }}'"
-          echo "Description:   '${{ github.event.milestone.description }}'"
-          echo "Due on:        '${{ github.event.milestone.due_on }}'"
+          echo "Projects:      '${PROJECT_KEYS}'"
+          echo "Title:         '${MILESTONE_TITLE}'"
+          echo "Description:   '${MILESTONE_DESCRIPTION}'"
+          echo "Due on:        '${MILESTONE_DUE_ON}'"
 
       - name: Create Jira version in each project (skip if already exists)
         shell: bash
@@ -39,9 +42,9 @@ jobs:
             exit 1
           fi
 
-          NAME="${{ github.event.milestone.title }}"
-          DESC="${{ github.event.milestone.description }}"
-          DUE_ON="${{ github.event.milestone.due_on }}"
+          NAME="${MILESTONE_TITLE}"
+          DESC="${MILESTONE_DESCRIPTION}"
+          DUE_ON="${MILESTONE_DUE_ON}"
 
           # GitHub due_on is ISO 8601; Jira expects YYYY-MM-DD
           RELEASE_DATE=""
@@ -132,12 +135,13 @@ jobs:
       JIRA_BASE_URL: https://scylladb.atlassian.net
       JIRA_AUTH: ${{ secrets.caller_jira_auth }}
       PROJECT_KEYS: ${{ inputs.jira_project_keys }}
+      MILESTONE_TITLE: ${{ github.event.milestone.title }}
 
     steps:
       - name: Debug milestone input
         run: |
-          echo "Projects:      '${{ inputs.jira_project_keys }}'"
-          echo "Title:         '${{ github.event.milestone.title }}'"
+          echo "Projects:      '${PROJECT_KEYS}'"
+          echo "Title:         '${MILESTONE_TITLE}'"
           echo "Action:        '${{ github.event.action }}'"
 
       - name: Release Jira version in each project
@@ -150,7 +154,7 @@ jobs:
             exit 1
           fi
 
-          NAME="${{ github.event.milestone.title }}"
+          NAME="${MILESTONE_TITLE}"
           TODAY="$(date -u +%Y-%m-%d)"
 
           echo "Version name:  ${NAME}"
