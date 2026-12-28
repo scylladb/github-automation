@@ -20,6 +20,7 @@ import sys
 from urllib.parse import quote
 
 from jira_sync_modules import (
+    JIRA_API_URL,
     _jira_get,
     _jira_post,
     _jira_put,
@@ -29,7 +30,7 @@ from jira_sync_modules import (
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
-JIRA_BASE_URL = "https://scylladb.atlassian.net"
+JIRA_BASE_URL = "https://scylladb.atlassian.net"  # links only
 
 # ---------------------------------------------------------------------------
 # Environment
@@ -227,7 +228,7 @@ def _find_jira_account_id(display_name: str) -> str | None:
     """Best-effort lookup of a Jira accountId by display name."""
     if not display_name:
         return None
-    url = f"{JIRA_BASE_URL}/rest/api/3/user/search?query={quote(display_name)}&maxResults=50"
+    url = f"{JIRA_API_URL}/rest/api/3/user/search?query={quote(display_name)}&maxResults=50"
     result = _jira_get(url, JIRA_AUTH)
     if result and isinstance(result, list):
         for user in result:
@@ -306,7 +307,7 @@ def create_jira_issue() -> str | None:
     print(f"  priority = {priority}")
     print(f"  reporter = {GH_REPORTER_NAME!r} -> {reporter_id}")
 
-    url = f"{JIRA_BASE_URL}/rest/api/3/issue"
+    url = f"{JIRA_API_URL}/rest/api/3/issue"
     status, body = _jira_post(url, payload, JIRA_AUTH)
 
     if status not in (200, 201):
@@ -321,7 +322,7 @@ def create_jira_issue() -> str | None:
     assignee_id = _find_jira_account_id(GH_ASSIGNEE_NAME)
     if assignee_id:
         print(f"  assignee = {GH_ASSIGNEE_NAME!r} -> {assignee_id}")
-        assign_url = f"{JIRA_BASE_URL}/rest/api/3/issue/{jira_key}/assignee"
+        assign_url = f"{JIRA_API_URL}/rest/api/3/issue/{jira_key}/assignee"
         a_status, a_body = _jira_put(assign_url, {"accountId": assignee_id}, JIRA_AUTH)
         if a_status not in (200, 204):
             print(f"WARNING: Could not assign {jira_key} (HTTP {a_status}): {a_body}")

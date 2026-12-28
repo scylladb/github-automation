@@ -46,7 +46,8 @@ KNOWN_PROJECT_PREFIXES = {
     "STAG", "TOOLS", "UX", "VECTOR", "WEBINSTALL",
 }
 
-JIRA_BASE_URL = "https://scylladb.atlassian.net"
+# REST calls: a service account's API token only works through this gateway, not the site URL
+JIRA_API_URL = "https://api.atlassian.com/ex/jira/440509d8-b7c6-4d6f-90cd-6912671b050c"
 SCYLLA_COMPONENTS_FIELD = "customfield_10321"
 SYMPTOM_FIELD = "customfield_11120"
 
@@ -236,7 +237,7 @@ def _fetch_jira_project_keys(jira_auth: str) -> set[str]:
 
     jira_auth is expected as "email:api_token" (Basic auth).
     """
-    url = f"{JIRA_BASE_URL}/rest/api/3/project/search?maxResults=1000"
+    url = f"{JIRA_API_URL}/rest/api/3/project/search?maxResults=1000"
 
     encoded = base64.b64encode(jira_auth.encode()).decode()
 
@@ -269,7 +270,7 @@ def _filter_out_excluded_issue_types(keys: list[str], jira_auth: str) -> list[st
 
     kept: list[str] = []
     for key in keys:
-        url = f"{JIRA_BASE_URL}/rest/api/3/issue/{key}?fields=issuetype"
+        url = f"{JIRA_API_URL}/rest/api/3/issue/{key}?fields=issuetype"
         resp = _jira_get(url, jira_auth)
 
         if resp is None:
@@ -597,7 +598,7 @@ def add_label_to_jira_issue(jira_keys_json: str, label: str, jira_auth: str) -> 
     not_found_keys: list[str] = []
 
     for key in keys:
-        issue_url = f"{JIRA_BASE_URL}/rest/api/3/issue/{key}"
+        issue_url = f"{JIRA_API_URL}/rest/api/3/issue/{key}"
         print(f"{action_desc} on {key} ...")
 
         code, body_text = _jira_put(issue_url, payload, jira_auth)
@@ -710,7 +711,7 @@ def remove_label_from_jira_issue(jira_keys_json: str, label: str, jira_auth: str
     not_found_keys: list[str] = []
 
     for key in keys:
-        issue_url = f"{JIRA_BASE_URL}/rest/api/3/issue/{key}"
+        issue_url = f"{JIRA_API_URL}/rest/api/3/issue/{key}"
         print(f"{action_desc} on {key} ...")
 
         code, body_text = _jira_put(issue_url, payload, jira_auth)
@@ -799,7 +800,7 @@ def get_issue_status_category(key: str, jira_auth: str) -> tuple[int, str]:
     whatever its name in the issue's workflow. http_code is 0 on a network error.
     """
     encoded_auth = base64.b64encode(jira_auth.encode()).decode()
-    req = Request(f"{JIRA_BASE_URL}/rest/api/3/issue/{key}?fields=status")
+    req = Request(f"{JIRA_API_URL}/rest/api/3/issue/{key}?fields=status")
     req.add_header("Accept", "application/json")
     req.add_header("Authorization", f"Basic {encoded_auth}")
     try:
@@ -824,7 +825,7 @@ def _parse_jira_time(value: str) -> datetime | None:
 
 def get_jira_account_id(jira_auth: str) -> str | None:
     """Return the accountId of the account *jira_auth* belongs to, or None on error."""
-    resp = _jira_get(f"{JIRA_BASE_URL}/rest/api/3/myself", jira_auth)
+    resp = _jira_get(f"{JIRA_API_URL}/rest/api/3/myself", jira_auth)
     if not isinstance(resp, dict):
         return None
     return resp.get("accountId") or None
@@ -842,7 +843,7 @@ def status_changed_since(
     """
     start_at = 0
     while True:
-        url = (f"{JIRA_BASE_URL}/rest/api/3/issue/{key}/changelog"
+        url = (f"{JIRA_API_URL}/rest/api/3/issue/{key}/changelog"
                f"?startAt={start_at}&maxResults=100")
         resp = _jira_get(url, jira_auth)
         if not isinstance(resp, dict):
@@ -902,7 +903,7 @@ def extract_jira_issue_details(jira_keys_json: str, jira_auth: str) -> tuple[str
     not_found_keys: list[str] = []
 
     for key in keys:
-        url = f"{JIRA_BASE_URL}/rest/api/3/issue/{key}?fields={fields_param}"
+        url = f"{JIRA_API_URL}/rest/api/3/issue/{key}?fields={fields_param}"
         print(f"Fetching Jira issue: {key}")
 
         resp = _jira_get(url, jira_auth)
@@ -1455,7 +1456,7 @@ def _set_date_field(key: str, field_id: str, field_label: str, jira_auth: str) -
     today = date.today().isoformat()
     print(f"Setting {field_label} to {today} for {key} (field: {field_id})")
     payload = {"fields": {field_id: today}}
-    code, body_text = _jira_put(f"{JIRA_BASE_URL}/rest/api/3/issue/{key}", payload, jira_auth)
+    code, body_text = _jira_put(f"{JIRA_API_URL}/rest/api/3/issue/{key}", payload, jira_auth)
     if code not in (200, 204):
         print(f"Warning: Failed to set {field_label} for {key} (HTTP {code})")
         print(body_text[:200])
@@ -1464,7 +1465,7 @@ def _set_date_field(key: str, field_id: str, field_label: str, jira_auth: str) -
 
 def _get_issue_status_name(key: str, jira_auth: str) -> str:
     """Return the live status name of *key*, or "" if it cannot be read."""
-    data = _jira_get(f"{JIRA_BASE_URL}/rest/api/3/issue/{key}?fields=status", jira_auth)
+    data = _jira_get(f"{JIRA_API_URL}/rest/api/3/issue/{key}?fields=status", jira_auth)
     if not isinstance(data, dict):
         return ""
     status = (data.get("fields") or {}).get("status") or {}
@@ -1473,7 +1474,7 @@ def _get_issue_status_name(key: str, jira_auth: str) -> str:
 
 def _post_transition(key: str, transition_id: str, jira_auth: str) -> tuple[int, str]:
     """POST a single status transition for *key*. Returns (http_code, body)."""
-    url = f"{JIRA_BASE_URL}/rest/api/3/issue/{key}/transitions"
+    url = f"{JIRA_API_URL}/rest/api/3/issue/{key}/transitions"
     payload = {"transition": {"id": transition_id}}
     return _jira_post(url, payload, jira_auth)
 
@@ -1793,7 +1794,7 @@ def add_comment_to_jira(
     failed = 0
 
     for key in keys:
-        url = f"{JIRA_BASE_URL}/rest/api/3/issue/{key}/comment"
+        url = f"{JIRA_API_URL}/rest/api/3/issue/{key}/comment"
         print(f"Posting comment on {key} ...")
 
         code, body_text = _jira_post(url, payload, jira_auth)
@@ -1858,7 +1859,7 @@ def add_pr_weblink_to_jira(
     failed = 0
 
     for key in keys:
-        get_url = f"{JIRA_BASE_URL}/rest/api/3/issue/{key}/remotelink"
+        get_url = f"{JIRA_API_URL}/rest/api/3/issue/{key}/remotelink"
         print(f"Fetching existing remote links for {key} ...")
         existing = _jira_get(get_url, jira_auth)
         if existing is None:
@@ -1887,7 +1888,7 @@ def add_pr_weblink_to_jira(
             skipped += 1
             continue
 
-        post_url = f"{JIRA_BASE_URL}/rest/api/3/issue/{key}/remotelink"
+        post_url = f"{JIRA_API_URL}/rest/api/3/issue/{key}/remotelink"
         code, body_text = _jira_post(post_url, payload, jira_auth)
         if code in (200, 201):
             print(f"OK {key} ({code}) web link added.")
@@ -1943,7 +1944,7 @@ def _jira_issue_exists(issue_key: str, jira_auth: str) -> bool | None:
     """
     if not jira_auth:
         return None
-    url = f"{JIRA_BASE_URL}/rest/api/3/issue/{issue_key}?fields=key"
+    url = f"{JIRA_API_URL}/rest/api/3/issue/{issue_key}?fields=key"
     encoded = base64.b64encode(jira_auth.encode()).decode()
     req = Request(url)
     req.add_header("Accept", "application/json")

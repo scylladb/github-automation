@@ -211,7 +211,7 @@ class TestAddCommentToJira:
         jsm.add_comment_to_jira('["SCT-1"]', "Closed via PR merge ", "u:t",
                                 link_text="Title", link_url="https://x/pull/7",
                                 author="alice", assignees=["bob"])
-        assert [url for url, _ in posts] == [f"{jsm.JIRA_BASE_URL}/rest/api/3/issue/SCT-1/comment"]
+        assert [url for url, _ in posts] == [f"{jsm.JIRA_API_URL}/rest/api/3/issue/SCT-1/comment"]
         assert _plain(posts[0][1]) == "Closed via PR merge Title. Author: @alice. Assignee: @bob."
 
     def test_callers_that_pass_no_people_are_unchanged(self, posts):
