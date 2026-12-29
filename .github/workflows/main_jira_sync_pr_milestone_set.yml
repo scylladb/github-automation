@@ -28,7 +28,7 @@ jobs:
           JIRA_KEYS_JSON: ${{ needs.extract.outputs['jira-keys-json'] }}
           MILESTONE_TITLE: ${{ github.event.pull_request.milestone.title }}
         run: |
-          echo "event_name='${{ github.event_name }}'"
+          echo "event_name='${GITHUB_EVENT_NAME}'"
           echo "action='${EVENT_ACTION}'"
           echo "milestone_title='${MILESTONE_TITLE}'"
           echo "jira-keys-json='${JIRA_KEYS_JSON}'"
@@ -94,7 +94,7 @@ jobs:
 
             VERSION_EXISTS=false
             if [ "$VC_HTTP" = "200" ]; then
-              if echo "$VC_BODY" | jq -e ".[] | select(.name == \"$MILESTONE_TITLE\")" > /dev/null 2>&1; then
+              if echo "$VC_BODY" | jq -e --arg name "$MILESTONE_TITLE" '.[] | select(.name == $name)' > /dev/null 2>&1; then
                 VERSION_EXISTS=true
               fi
             fi
@@ -102,12 +102,14 @@ jobs:
             if [ "$VERSION_EXISTS" = "false" ]; then
               echo "Version '${MILESTONE_TITLE}' does not exist in project ${PROJECT_KEY}. Creating it..."
               
+              CREATE_PAYLOAD=$(jq -n --arg name "$MILESTONE_TITLE" --arg project "$PROJECT_KEY" \
+                '{name: $name, project: $project}')
               CREATE_RESP=$(curl -sS -w "\n%{http_code}" \
                 -X POST "${JIRA_BASE_URL}/rest/api/3/version" \
                 --user "${JIRA_AUTH}" \
                 -H "Accept: application/json" \
                 -H "Content-Type: application/json" \
-                --data "{\"name\": \"${MILESTONE_TITLE}\", \"project\": \"${PROJECT_KEY}\"}")
+                --data "$CREATE_PAYLOAD")
 
               CREATE_HTTP=$(echo "$CREATE_RESP" | tail -1)
               CREATE_BODY=$(echo "$CREATE_RESP" | sed '$d')

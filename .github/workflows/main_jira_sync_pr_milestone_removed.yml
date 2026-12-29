@@ -28,7 +28,7 @@ jobs:
           JIRA_KEYS_JSON: ${{ needs.extract.outputs['jira-keys-json'] }}
           MILESTONE_TITLE: ${{ github.event.milestone.title }}
         run: |
-          echo "event_name='${{ github.event_name }}'"
+          echo "event_name='${GITHUB_EVENT_NAME}'"
           echo "action='${EVENT_ACTION}'"
           echo "removed_milestone_title='${MILESTONE_TITLE}'"
           echo "jira-keys-json='${JIRA_KEYS_JSON}'"

@@ -427,11 +427,12 @@ jobs:
           BASE_BRANCH: ${{ steps.pr.outputs.base_branch }}
           HEAD_COMMIT: ${{ steps.pr.outputs.head_commit }}
           LABEL_NAME: ${{ steps.pr.outputs.label_name }}
+          PR_NUMBER: ${{ inputs.pull_request_number }}
         run: |
           python .github/scripts/auto-backport-jira.py \
             --repo "${{ github.repository }}" \
             --base-branch "$BASE_BRANCH" \
-            --pull-request "${{ inputs.pull_request_number }}" \
+            --pull-request "$PR_NUMBER" \
             --head-commit "$HEAD_COMMIT" \
             --label "$LABEL_NAME"
             
@@ -457,12 +458,13 @@ jobs:
           GITHUB_TOKEN: ${{ steps.app_token.outputs.token || secrets.gh_token }}
           JIRA_AUTH: ${{ secrets.jira_auth }}
           BASE_BRANCH: ${{ steps.pr.outputs.base_branch }}
+          PR_NUMBER: ${{ inputs.pull_request_number }}
         run: |
           python .github/scripts/auto-backport-jira.py \
             --repo "${{ github.repository }}" \
             --base-branch "$BASE_BRANCH" \
             --chain-backport \
-            --merged-pr "${{ inputs.pull_request_number }}"
+            --merged-pr "$PR_NUMBER"
 
       - name: Check for conflicted backport PRs
         id: check_conflicts
