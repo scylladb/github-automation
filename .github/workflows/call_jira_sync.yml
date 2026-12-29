@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   jira-sync:
-    uses: ./.github/workflows/main_pr_events_jira_sync.yml
+    uses: $/.github/workflows/main_pr_events_jira_sync.yml
     with:
       caller_action: ${{ github.event.action }}
     secrets:
