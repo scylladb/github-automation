@@ -18,6 +18,9 @@ on:
         description: "JSON array of Jira keys"
         value: ${{ jobs.extract_jira_keys_from_pr.outputs.jira-keys-json }}
 
+# The job does not use the GitHub token
+permissions: {}
+
 jobs:
   extract_jira_keys_from_pr:
     runs-on: ubuntu-slim

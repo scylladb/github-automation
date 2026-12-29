@@ -100,11 +100,35 @@ The workflow is configured to run once a day at 8 AM UTC.
 
 ### Setting up Secrets
 
-In your GitHub repository, go to Settings > Secrets and variables > Actions and add the following secrets:
+In your GitHub repository, go to Settings > Secrets and variables > Actions and add the following secret:
 
-- `AWS_ACCESS_KEY_ID`: Your AWS access key ID
-- `AWS_SECRET_ACCESS_KEY`: Your AWS secret access key
 - `SLACK_WEBHOOK_URL`: Slack incoming webhook URL for notifications
+
+### AWS access
+
+The workflow gets short-lived AWS credentials through OIDC, so there are no AWS keys in GitHub. It assumes the role `github-automation-aws-instance-monitor` in account 158855661827, which needs:
+
+- The GitHub OIDC provider `token.actions.githubusercontent.com` in the account, with the audience `sts.amazonaws.com`
+- A trust policy that allows only the `main` branch of this repo:
+  ```json
+  {
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Effect": "Allow",
+        "Principal": {"Federated": "arn:aws:iam::158855661827:oidc-provider/token.actions.githubusercontent.com"},
+        "Action": "sts:AssumeRoleWithWebIdentity",
+        "Condition": {
+          "StringEquals": {
+            "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+            "token.actions.githubusercontent.com:sub": "repo:scylladb/github-automation:ref:refs/heads/main"
+          }
+        }
+      }
+    ]
+  }
+  ```
+- A policy that allows only `ec2:DescribeRegions` and `ec2:DescribeInstances`
 
 ### Workflow Details
 
@@ -113,8 +137,9 @@ The workflow file is located at `.github/workflows/daily-aws-instance-monitor.ym
 1. Checkout the repository
 2. Set up Python 3.x
 3. Install required dependencies (`boto3`, `tabulate`)
-4. Run the script with the environment variables set from secrets
-5. Post instances exceeding keep time to Slack
+4. Assume the AWS role through OIDC (skipped for a test message)
+5. Run the script
+6. Post instances exceeding keep time to Slack
 
 You can also manually trigger the workflow from the Actions tab in GitHub.
 

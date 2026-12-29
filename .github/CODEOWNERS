@@ -1,0 +1,5 @@
+# Workflows, and the scripts they run, get repository tokens and secrets.
+# The first pattern also covers this file.
+/.github/ @yaronkaikov @Annamikhlin
+/scripts/ @yaronkaikov @Annamikhlin
+/aws_instance_monitor/ @yaronkaikov @Annamikhlin

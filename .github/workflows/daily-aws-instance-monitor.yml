@@ -16,6 +16,9 @@ permissions:
 jobs:
   monitor:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write # AWS role via OIDC
 
     steps:
     - name: Checkout repository
@@ -33,10 +36,15 @@ jobs:
         python -m pip install --upgrade pip
         pip install boto3 tabulate
 
+    - name: Configure AWS credentials via OIDC
+      if: ${{ !inputs.test_message }}
+      uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+      with:
+        role-to-assume: arn:aws:iam::158855661827:role/github-automation-aws-instance-monitor
+        aws-region: us-east-1
+
     - name: Run AWS Instance Monitor (Daily Report)
       env:
-        AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-        AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
         SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
         SLACK_TEST_MESSAGE: ${{ inputs.test_message }}
         REPORT_TYPE: "daily"
