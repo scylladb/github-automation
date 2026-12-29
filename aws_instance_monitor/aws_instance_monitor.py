@@ -7,28 +7,32 @@ import json
 import urllib.request
 from collections import defaultdict
 
-def post_to_slack(webhook_url, payload):
+def post_to_slack(token, channel, payload):
     req = urllib.request.Request(
-        webhook_url,
-        data=json.dumps(payload).encode('utf-8'),
-        headers={'Content-Type': 'application/json'},
+        'https://slack.com/api/chat.postMessage',
+        data=json.dumps({'channel': channel, **payload}).encode('utf-8'),
+        headers={
+            'Authorization': f'Bearer {token}',
+            'Content-Type': 'application/json; charset=utf-8',
+        },
     )
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
-            resp.read()
+            result = json.load(resp)
     except Exception as e:
         sys.exit(f"❌ Error sending Slack message: {e}")
+    # Slack answers 200 with {"ok": false} when it rejects the message
+    if not result.get('ok'):
+        sys.exit(f"❌ Slack rejected the message to {channel}: {result.get('error')}")
     print("📨 Slack notification sent.")
 
 def main():
-    webhook_url = os.getenv('SLACK_WEBHOOK_URL', '').strip().strip('"\'')
-    if webhook_url and not webhook_url.startswith('https://hooks.slack.com/'):
-        sys.exit("❌ SLACK_WEBHOOK_URL is not a Slack incoming webhook URL "
-                 "(expected https://hooks.slack.com/services/...)")
+    slack_token = os.getenv('SLACK_BOT_TOKEN', '').strip()
+    slack_channel = os.getenv('SLACK_CHANNEL', '').strip() or '#releng-team'
     if os.getenv('SLACK_TEST_MESSAGE', '').lower() == 'true':
-        if not webhook_url:
-            sys.exit("❌ SLACK_WEBHOOK_URL not set")
-        post_to_slack(webhook_url, {'text': 'AWS Instance Monitor: test message - Slack notifications are working.'})
+        if not slack_token:
+            sys.exit("❌ SLACK_BOT_TOKEN not set")
+        post_to_slack(slack_token, slack_channel, {'text': 'AWS Instance Monitor: test message - Slack notifications are working.'})
         return
 
     # Get report type from environment variable
@@ -150,8 +154,8 @@ def main():
         print("No exceeding instances to report - Slack message not sent.")
         return
 
-    if not webhook_url:
-        sys.exit("❌ SLACK_WEBHOOK_URL not set - cannot report exceeding instances")
+    if not slack_token:
+        sys.exit("❌ SLACK_BOT_TOKEN not set - cannot report exceeding instances")
 
     if report_type == 'daily':
         title = 'Daily AWS Instance Report - Instances Exceeding Keep Time'
@@ -183,7 +187,7 @@ def main():
         ],
     }
 
-    post_to_slack(webhook_url, payload)
+    post_to_slack(slack_token, slack_channel, payload)
 
 if __name__ == "__main__":
     main()

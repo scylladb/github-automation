@@ -16,7 +16,7 @@ This Python script monitors all running EC2 instances across all AWS regions in 
 - Python 3.x installed
 - AWS credentials configured (e.g., via AWS CLI, environment variables, or IAM roles)
 - Required Python packages: `boto3`, `tabulate`
-- A Slack incoming webhook URL for notifications
+- A Slack bot token with the `chat:write` scope, for a bot that can post to the channel
 
 ## Installation
 
@@ -43,7 +43,8 @@ REPORT_TYPE=exceeding python aws_instance_monitor.py
 ### Environment Variables
 
 - `REPORT_TYPE` - Set to `daily` for full report (default) or `exceeding` for exceeding-only report
-- `SLACK_WEBHOOK_URL` - Slack incoming webhook to post to. Required when instances exceed their keep time; the run fails if it is missing or the post fails.
+- `SLACK_BOT_TOKEN` - Slack bot token to post with. Required when instances exceed their keep time; the run fails if it is missing or the post fails.
+- `SLACK_CHANNEL` - Slack channel to post to. Default: `#releng-team`
 
 ### GitHub Actions
 
@@ -100,9 +101,7 @@ The workflow is configured to run once a day at 8 AM UTC.
 
 ### Setting up Secrets
 
-In your GitHub repository, go to Settings > Secrets and variables > Actions and add the following secret:
-
-- `SLACK_WEBHOOK_URL`: Slack incoming webhook URL for notifications
+The workflow uses the `SLACK_BOT_TOKEN` organization secret. This repo must be in the list of repositories that can access it.
 
 ### AWS access
 
