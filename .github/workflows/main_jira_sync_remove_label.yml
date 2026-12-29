@@ -17,6 +17,7 @@ jobs:
           repository: scylladb/github-automation
           ref: main
           path: _automation
+          persist-credentials: false
 
       - name: Run manage_unlabeled_gh_event
         env:

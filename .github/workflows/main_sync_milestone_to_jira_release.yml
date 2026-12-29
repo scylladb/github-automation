@@ -136,13 +136,14 @@ jobs:
       JIRA_AUTH: ${{ secrets.caller_jira_auth }}
       PROJECT_KEYS: ${{ inputs.jira_project_keys }}
       MILESTONE_TITLE: ${{ github.event.milestone.title }}
+      EVENT_ACTION: ${{ github.event.action }}
 
     steps:
       - name: Debug milestone input
         run: |
           echo "Projects:      '${PROJECT_KEYS}'"
           echo "Title:         '${MILESTONE_TITLE}'"
-          echo "Action:        '${{ github.event.action }}'"
+          echo "Action:        '${EVENT_ACTION}'"
 
       - name: Release Jira version in each project
         shell: bash

@@ -1,4 +1,4 @@
-﻿name: Sync With Jira - PR Milestone Set
+name: Sync With Jira - PR Milestone Set
 
 on:
   workflow_call:
@@ -6,9 +6,11 @@ on:
       caller_jira_auth:
         required: true
 
+permissions: {}
+
 jobs:
   extract:
-    uses: scylladb/github-automation/.github/workflows/extract_jira_keys.yml@main
+    uses: scylladb/github-automation/.github/workflows/extract_jira_keys.yml@2410a588eb604bcec7d8cb69e7f9adf23550ddff # main
     with:
       pr_title: ${{ github.event.pull_request.title }}
       pr_body:  ${{ github.event.pull_request.body }}
@@ -22,12 +24,14 @@ jobs:
       - name: Debug data
         env:
           GITHUB_CONTEXT: ${{ toJson(github) }}
+          EVENT_ACTION: ${{ github.event.action }}
+          JIRA_KEYS_JSON: ${{ needs.extract.outputs['jira-keys-json'] }}
           MILESTONE_TITLE: ${{ github.event.pull_request.milestone.title }}
         run: |
           echo "event_name='${{ github.event_name }}'"
-          echo "action='${{ github.event.action }}'"
+          echo "action='${EVENT_ACTION}'"
           echo "milestone_title='${MILESTONE_TITLE}'"
-          echo "jira-keys-json='${{ needs.extract.outputs['jira-keys-json'] }}'"
+          echo "jira-keys-json='${JIRA_KEYS_JSON}'"
           echo "~~~~~~~~~~~ GitHub Context ~~~~~~~~~~~"
           echo "$GITHUB_CONTEXT"
 

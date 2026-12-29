@@ -10,12 +10,9 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
-          fetch-depth: 0
+          fetch-depth: 0  # all branches, so the base commit too
           ref: ${{ github.event.pull_request.head.sha }}
-
-      - name: Fetch base branch
-        run: |
-          git fetch origin ${{ github.event.pull_request.base.ref }}
+          persist-credentials: false
 
       - name: Fetch allowed emails list
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
@@ -23,6 +20,7 @@ jobs:
           repository: scylladb/github-automation
           sparse-checkout: .github/workflows/allowed_emails.txt
           path: _github_automation
+          persist-credentials: false
 
       - name: Validate author emails
         id: validate
@@ -200,21 +198,24 @@ jobs:
       - name: Delete resolved validation comment
         if: success() && steps.find_comment.outputs.comment-id != ''
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          COMMENT_ID: ${{ steps.find_comment.outputs.comment-id }}
         with:
           script: |
             await github.rest.issues.deleteComment({
               owner: context.repo.owner,
               repo: context.repo.repo,
-              comment_id: ${{ steps.find_comment.outputs.comment-id }}
+              comment_id: Number(process.env.COMMENT_ID)
             });
 
       - name: Set commit status
         if: always()
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          OUTCOME: ${{ steps.validate.outcome }}
         with:
           script: |
-            const state = '${{ steps.validate.outcome }}' === 'success' ? 'success' : 'failure';
-            const invalid_count = '${{ steps.validate.outputs.invalid_count }}';
+            const state = process.env.OUTCOME === 'success' ? 'success' : 'failure';
             
             let description;
             if (state === 'success') {

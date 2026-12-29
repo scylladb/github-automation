@@ -52,6 +52,7 @@ jobs:
           # pinned SHA also pins the sync logic (RELENG-1033). Falls back to main
           # if the runner does not provide job.workflow_sha.
           ref: ${{ job.workflow_sha || 'main' }}
+          persist-credentials: false
       - name: Run Jira sync orchestrator
         env:
           CALLER_ACTION_INPUT: ${{ inputs.caller_action }}

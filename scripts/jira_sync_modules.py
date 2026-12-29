@@ -555,8 +555,6 @@ def _jira_put(url: str, payload: dict, jira_auth: str) -> tuple[int, str]:
 def add_label_to_jira_issue(jira_keys_json: str, label: str, jira_auth: str) -> list[str]:
     """Add a label, priority, or Scylla component to every Jira issue in *jira_keys_json*.
 
-    Replicates the logic of add_label_to_jira_issue.yml in pure Python.
-
     Modes:
       - P0..P4           -> sets the issue priority field
       - area/<component>   -> adds a Scylla component (customfield_10321)
@@ -655,8 +653,6 @@ def add_label_to_jira_issue(jira_keys_json: str, label: str, jira_auth: str) -> 
 
 def remove_label_from_jira_issue(jira_keys_json: str, label: str, jira_auth: str) -> list[str]:
     """Remove a label or Scylla component from every Jira issue in *jira_keys_json*.
-
-    Replicates the logic of remove_label_from_jira_issue.yml in pure Python.
 
     Modes:
       - area/<component>  -> removes a Scylla component (customfield_10321)
@@ -871,8 +867,6 @@ def _csv_escape(value: str) -> str:
 
 def extract_jira_issue_details(jira_keys_json: str, jira_auth: str) -> tuple[str, str, list[str]]:
     """Fetch Jira issue details and produce a CSV plus a deduplicated labels string.
-
-    Replicates the logic of extract_jira_issue_details.yml in pure Python.
 
     Returns (csv_content, labels_csv, not_found_keys).
     not_found_keys lists issue keys that returned 404 or other fetch errors.
@@ -1319,8 +1313,6 @@ def apply_jira_labels_to_pr(
 ) -> None:
     """Apply Jira-derived labels to a GitHub PR.
 
-    Replicates the logic of apply_labels_to_pr.yml in pure Python.
-
     1. Compute the final label set (priority, area/*, plain labels).
     2. Remove stale P0-P4 labels from the PR.
     3. Add each computed label to the PR via the GitHub API.
@@ -1489,8 +1481,6 @@ def jira_status_transition(
 
     Returns the keys that were transitioned successfully (to the target or its
     fallback).
-
-    Replicates the logic of jira_transition.yml in pure Python.
 
     1. Parse the details CSV and categorize issues.
     2. For issues moving to a working state, set start date if empty.
@@ -1741,8 +1731,6 @@ def add_comment_to_jira(
     assignees: list[str] | tuple[str, ...] = (),
 ) -> None:
     """Add a comment to one or more Jira issues.
-
-    Replicates the logic of add_comment_to_jira.yml in pure Python.
 
     Parameters
     ----------
