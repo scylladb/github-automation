@@ -12,6 +12,9 @@ on:
         description: "Plain 'email:api_token' for Jira Cloud Basic auth"
         required: true
 
+# The jobs do not use the GitHub token
+permissions: {}
+
 jobs:
   create_jira_releases:
     if: github.event.action == 'created'
