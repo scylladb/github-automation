@@ -636,6 +636,15 @@ jobs:
             return $status
           }
 
+          # Whether the backport bot itself pushed this commit to the branch. The actor comes
+          # from GitHub, unlike the author and committer of a commit, which anyone can set.
+          pushed_by_bot() {  # <owner/repo> <branch> <sha>
+            local pushes
+            pushes=$(gh_retry api --method GET "repos/$1/activity" -f ref="refs/heads/$2" -F per_page=100 \
+              --jq '.[] | "\(.actor.login) \(.after)"') || return 1
+            grep -qxF "${BACKPORT_BOT_LOGIN:-scylladbbot} $3" <<< "$pushes"
+          }
+
           # Find draft PRs with 'conflicts' label opened by scylladbbot or, when configured, by the GitHub App
           CONFLICTED_PRS=""
           for author in "--author=scylladbbot" ${APP_SLUG:+"--app=${APP_SLUG}"}; do
@@ -710,6 +719,15 @@ jobs:
             git remote set-url fork "https://github.com/${FORK_OWNER}/${HEAD_REPO}.git"
             git fetch fork "${HEAD_BRANCH}"
             git fetch origin "${BASE_BRANCH}"
+
+            # The resolver runs in the PR's files with secrets, and more people can push to the
+            # branch repo than to this one: take only a head that the bot pushed.
+            HEAD_SHA=$(git rev-parse "fork/${HEAD_BRANCH}")
+            if ! pushed_by_bot "${FORK_OWNER}/${HEAD_REPO}" "$HEAD_BRANCH" "$HEAD_SHA"; then
+              echo "::warning::Could not confirm that ${BACKPORT_BOT_LOGIN:-scylladbbot} pushed ${HEAD_SHA}, the head of PR #${PR_NUMBER}: skipping it. Resolve its conflicts by hand."
+              echo "::endgroup::"
+              continue
+            fi
             git checkout -B "${HEAD_BRANCH}" "fork/${HEAD_BRANCH}"
 
             # Commits before the AI resolution, and which of them added conflict markers,
