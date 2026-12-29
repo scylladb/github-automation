@@ -192,6 +192,11 @@ jobs:
         with:
           client-id: ${{ secrets.app_client_id }}
           private-key: ${{ secrets.app_private_key }}
+          # What the backports use; workflows is for backports that change .github/workflows
+          permission-contents: write
+          permission-issues: write
+          permission-pull-requests: write
+          permission-workflows: write
           # Only this repo, unless submodule backports or the branch repo need more
           owner: ${{ steps.creds.outputs.token_repos != steps.creds.outputs.repo_name && github.repository_owner || '' }}
           repositories: >-
@@ -199,11 +204,16 @@ jobs:
               && steps.creds.outputs.token_repos || '' }}
 
       - name: Dump inputs
+        env:
+          EVENT_TYPE: ${{ inputs.event_type }}
+          BASE_BRANCH: ${{ inputs.base_branch }}
+          COMMITS: ${{ inputs.commits }}
+          PR_NUMBER: ${{ inputs.pull_request_number }}
         run: |
-          echo "event_type: ${{ inputs.event_type }}"
-          echo "base_branch: ${{ inputs.base_branch }}"
-          echo "commits: ${{ inputs.commits }}"
-          echo "pull_request_number: ${{ inputs.pull_request_number }}"
+          echo "event_type: $EVENT_TYPE"
+          echo "base_branch: $BASE_BRANCH"
+          echo "commits: $COMMITS"
+          echo "pull_request_number: $PR_NUMBER"
 
       - name: Read the PR
         id: pr
@@ -285,6 +295,7 @@ jobs:
           token: ${{ steps.app_token.outputs.token || secrets.gh_token }}
           path: automation
           
+          persist-credentials: false
       - name: Checkout calling repository
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
@@ -293,6 +304,7 @@ jobs:
           token: ${{ steps.app_token.outputs.token || secrets.gh_token }}
           fetch-depth: 0
           path: repo
+          persist-credentials: false
           
       - name: Set up Git identity
         env:
@@ -326,11 +338,13 @@ jobs:
         working-directory: automation
         env:
           GITHUB_TOKEN: ${{ steps.app_token.outputs.token || secrets.gh_token }}
+          BASE_BRANCH: ${{ inputs.base_branch }}
+          COMMITS: ${{ inputs.commits }}
         run: |
           python .github/scripts/search_commits.py \
-            --commits "${{ inputs.commits }}" \
+            --commits "$COMMITS" \
             --repository "${{ github.repository }}" \
-            --ref "${{ inputs.base_branch }}"
+            --ref "$BASE_BRANCH"
             
       - name: Run auto-backport-jira.py for push events (promotion to master)
         if: inputs.event_type == 'push' && inputs.base_branch == format('refs/heads/{0}', env.DEFAULT_BRANCH)
@@ -338,18 +352,20 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ steps.app_token.outputs.token || secrets.gh_token }}
           JIRA_AUTH: ${{ secrets.jira_auth }}
-
+          BASE_BRANCH: ${{ inputs.base_branch }}
+          COMMITS: ${{ inputs.commits }}
         run: |
           python .github/scripts/auto-backport-jira.py \
             --repo "${{ github.repository }}" \
-            --base-branch "${{ inputs.base_branch }}" \
-            --commits "${{ inputs.commits }}"
+            --base-branch "$BASE_BRANCH" \
+            --commits "$COMMITS"
       
       - name: Check if push is to a version branch
         id: check_version_branch
         if: inputs.event_type == 'push'
+        env:
+          branch_name: ${{ inputs.base_branch }}
         run: |
-          branch_name="${{ inputs.base_branch }}"
           # Match branch-X.Y, next-X.Y, manager-X.Y, or branch-perf-v<N> patterns
           if [[ "$branch_name" =~ ^refs/heads/((branch|next)-[0-9]+\.[0-9]+|manager-[0-9]+\.[0-9]+|branch-perf-v[0-9]+)$ ]]; then
             echo "Push to version branch detected: $branch_name"
@@ -368,13 +384,15 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ steps.app_token.outputs.token || secrets.gh_token }}
           JIRA_AUTH: ${{ secrets.jira_auth }}
-
+          BASE_BRANCH: ${{ inputs.base_branch }}
+          COMMITS: ${{ inputs.commits }}
+          PROMOTED_TO_BRANCH: ${{ steps.check_version_branch.outputs.branch_short }}
         run: |
           python .github/scripts/auto-backport-jira.py \
             --repo "${{ github.repository }}" \
-            --base-branch "${{ inputs.base_branch }}" \
-            --commits "${{ inputs.commits }}" \
-            --promoted-to-branch "${{ steps.check_version_branch.outputs.branch_short }}"
+            --base-branch "$BASE_BRANCH" \
+            --commits "$COMMITS" \
+            --promoted-to-branch "$PROMOTED_TO_BRANCH"
             
       - name: Check if label matches backport pattern
         id: check_label
@@ -477,20 +495,26 @@ jobs:
 
       - name: Determine if a backport was actually performed
         id: set_backport_performed
+        env:
+          EVENT_TYPE: ${{ inputs.event_type }}
+          HAS_CONFLICTS: ${{ steps.check_conflicts.outputs.has_conflicts }}
+          BACKPORT_LABEL: ${{ steps.check_label.outputs.backport_label }}
+          PR_STATE: ${{ steps.pr.outputs.pr_state }}
+          IS_BACKPORT_PR: ${{ steps.check_backport.outputs.is_backport_pr }}
         run: |
           # A backport is considered performed when the event could have created or
           # processed backport PRs. This is used to gate the resolve-conflicts job
           # so it does not run on irrelevant events (e.g., backport/none label,
           # push to master with no resulting conflicts, or non-backport chain merges).
-          if [[ "${{ steps.check_conflicts.outputs.has_conflicts }}" == "true" ]]; then
+          if [[ "$HAS_CONFLICTS" == "true" ]]; then
             echo "backport_performed=true" >> $GITHUB_OUTPUT
-          elif [[ "${{ inputs.event_type }}" == "labeled" && "${{ steps.check_label.outputs.backport_label }}" == "true" \
-            && "${{ steps.pr.outputs.pr_state }}" == "closed" ]]; then
+          elif [[ "$EVENT_TYPE" == "labeled" && "$BACKPORT_LABEL" == "true" \
+            && "$PR_STATE" == "closed" ]]; then
             echo "backport_performed=true" >> $GITHUB_OUTPUT
-          elif [[ "${{ inputs.event_type }}" == "chain" && "${{ steps.check_backport.outputs.is_backport_pr }}" == "true" ]]; then
+          elif [[ "$EVENT_TYPE" == "chain" && "$IS_BACKPORT_PR" == "true" ]]; then
             echo "backport_performed=true" >> $GITHUB_OUTPUT
           else
-            echo "No backport performed for event_type=${{ inputs.event_type }}, skipping resolve-conflicts."
+            echo "No backport performed for event_type=$EVENT_TYPE, skipping resolve-conflicts."
             echo "backport_performed=false" >> $GITHUB_OUTPUT
           fi
 
@@ -525,13 +549,21 @@ jobs:
         with:
           client-id: ${{ secrets.app_client_id }}
           private-key: ${{ secrets.app_private_key }}
+          # What the backports use; workflows is for backports that change .github/workflows
+          permission-contents: write
+          permission-issues: write
+          permission-pull-requests: write
+          permission-workflows: write
+          # gh pr edit also reads the PR's team reviewers
+          permission-members: read
           # The resolver also pushes to backport branches in the branch repo
           owner: ${{ inputs.branch_repo != '' && github.repository_owner || '' }}
           repositories: >-
             ${{ inputs.branch_repo != ''
               && format('{0},{1}', github.event.repository.name, inputs.branch_repo) || '' }}
 
-      - name: Checkout calling repository
+      # Keeps its credentials: the conflict resolver step fetches from the branch repo, which can be private
+      - name: Checkout calling repository # zizmor: ignore[artipacked]
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           repository: ${{ github.repository }}
@@ -569,6 +601,8 @@ jobs:
           EVENT_TYPE: ${{ inputs.event_type }}
           LABEL_NAME: ${{ needs.backport.outputs.label_name }}
           TRIGGER_PR: ${{ inputs.pull_request_number }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          BRANCH_REPO: ${{ inputs.branch_repo }}
         run: |
           # Retry wrapper for gh CLI commands to handle transient GitHub API failures
           gh_retry() {
@@ -649,7 +683,7 @@ jobs:
             # The GitHub App token only covers this repo and the branch repo, so it can't push
             # to other heads (e.g. scylladbbot PRs opened before the switch to the App). Skip those.
             if [ -n "$APP_SLUG" ] && { [ "$FORK_OWNER" != "${{ github.repository_owner }}" ] \
-                || { [ "$HEAD_REPO" != "${{ github.event.repository.name }}" ] && [ "$HEAD_REPO" != "${{ inputs.branch_repo }}" ]; }; }; then
+                || { [ "$HEAD_REPO" != "$REPO_NAME" ] && [ "$HEAD_REPO" != "$BRANCH_REPO" ]; }; }; then
               echo "::warning::PR #${PR_NUMBER} is opened from ${FORK_OWNER}/${HEAD_REPO}, which the GitHub App token can't push to, skipping."
               echo "::endgroup::"
               continue

@@ -1,7 +1,8 @@
 name: Sync Jira Based on PR Events
 
 on:
-  pull_request_target:
+  # Fork PRs need the Jira secret. No PR code is checked out or run: only event fields are read, through env.
+  pull_request_target: # zizmor: ignore[dangerous-triggers]
     types: [opened, edited, ready_for_review, review_requested, labeled, unlabeled, closed]
 
 permissions:
@@ -11,7 +12,7 @@ permissions:
 
 jobs:
   jira-sync:
-    uses: scylladb/github-automation/.github/workflows/main_pr_events_jira_sync.yml@main
+    uses: ./.github/workflows/main_pr_events_jira_sync.yml
     with:
       caller_action: ${{ github.event.action }}
     secrets:

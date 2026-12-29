@@ -167,6 +167,7 @@ Set `branch_repo` to the name of a fork of the caller's repo with the same owner
 - Backport branches of the caller's repo are pushed there, and the PRs are opened from there into the caller's repo
 - Developers can push fixes to backport branches with write access on the fork only
 - The GitHub App must be installed on the fork; the app tokens then cover it
+- The GitHub App needs write access to contents, issues, pull requests and workflows, and read access to members. The workflow requests these, and the token step fails if one is not granted
 - Submodule backports in other repos are not affected
 
 ### Callers Without `pull_request_target`

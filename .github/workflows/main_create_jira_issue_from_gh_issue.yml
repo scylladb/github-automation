@@ -26,6 +26,7 @@ jobs:
         with:
           repository: scylladb/github-automation
           ref: main
+          persist-credentials: false
 
       - name: Create Jira issue and cross-link
         env:

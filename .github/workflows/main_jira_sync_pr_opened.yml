@@ -19,6 +19,7 @@ jobs:
         with:
           repository: scylladb/github-automation
           ref: main
+          persist-credentials: false
 
       - name: Run pr-opened orchestrator
         env:
