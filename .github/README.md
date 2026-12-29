@@ -238,7 +238,7 @@ permissions:
   issues: write
 jobs:
   event:
-    uses: scylladb/github-automation/.github/workflows/read-pr-event.yaml@ed0533431c5df0e91147e0af1295b285fe42c732 # main
+    uses: scylladb/github-automation/.github/workflows/read-pr-event.yaml@293768ad7cccdcf7db0e4d0cd58795abc2e2c3c4 # main
     permissions:
       actions: read
       pull-requests: read
@@ -246,7 +246,7 @@ jobs:
   jira-sync:
     needs: event
     if: needs.event.outputs.pr_number != ''
-    uses: scylladb/github-automation/.github/workflows/main_pr_events_jira_sync.yml@ed0533431c5df0e91147e0af1295b285fe42c732 # main
+    uses: scylladb/github-automation/.github/workflows/main_pr_events_jira_sync.yml@293768ad7cccdcf7db0e4d0cd58795abc2e2c3c4 # main
     with:
       caller_action: ${{ needs.event.outputs.action }}
       pr_number: ${{ needs.event.outputs.pr_number }}
@@ -261,7 +261,7 @@ jobs:
     if: >-
       needs.event.outputs.action == 'labeled'
       && (startsWith(needs.event.outputs.label, 'backport/') || needs.event.outputs.label == 'conflicts')
-    uses: scylladb/github-automation/.github/workflows/backport-with-jira.yaml@ed0533431c5df0e91147e0af1295b285fe42c732 # main
+    uses: scylladb/github-automation/.github/workflows/backport-with-jira.yaml@293768ad7cccdcf7db0e4d0cd58795abc2e2c3c4 # main
     with:
       event_type: 'labeled'
       read_pr_from_api: true
@@ -280,7 +280,7 @@ jobs:
   backport-chain:
     needs: event
     if: needs.event.outputs.action == 'closed'
-    uses: scylladb/github-automation/.github/workflows/backport-with-jira.yaml@ed0533431c5df0e91147e0af1295b285fe42c732 # main
+    uses: scylladb/github-automation/.github/workflows/backport-with-jira.yaml@293768ad7cccdcf7db0e4d0cd58795abc2e2c3c4 # main
     with:
       event_type: 'chain'
       read_pr_from_api: true
@@ -430,7 +430,7 @@ jobs:
   backport:
     # A PR closed without merging has nothing to chain
     if: github.event.action != 'closed' || github.event.pull_request.merged
-    uses: scylladb/github-automation/.github/workflows/backport-with-jira.yaml@ed0533431c5df0e91147e0af1295b285fe42c732 # main
+    uses: scylladb/github-automation/.github/workflows/backport-with-jira.yaml@293768ad7cccdcf7db0e4d0cd58795abc2e2c3c4 # main
     with:
       event_type: ${{ github.event_name == 'push' && 'push' || (github.event.action == 'labeled' && 'labeled' || 'chain') }}
       base_branch: ${{ github.event_name == 'push' && github.ref || format('refs/heads/{0}', github.event.pull_request.base.ref) }}
@@ -451,7 +451,7 @@ jobs:
       && github.event.action == 'closed'
       && github.event.pull_request.head.repo.full_name == github.repository
       && startsWith(github.event.pull_request.head.ref, 'backport/')
-    uses: scylladb/github-automation/.github/workflows/backport-with-jira.yaml@ed0533431c5df0e91147e0af1295b285fe42c732 # main
+    uses: scylladb/github-automation/.github/workflows/backport-with-jira.yaml@293768ad7cccdcf7db0e4d0cd58795abc2e2c3c4 # main
     with:
       event_type: 'closed'
       base_branch: refs/heads/${{ github.event.pull_request.base.ref }}
