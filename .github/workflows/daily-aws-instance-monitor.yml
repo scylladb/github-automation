@@ -45,7 +45,8 @@ jobs:
 
     - name: Run AWS Instance Monitor (Daily Report)
       env:
-        SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+        SLACK_CHANNEL: '#releng-team'
         SLACK_TEST_MESSAGE: ${{ inputs.test_message }}
         REPORT_TYPE: "daily"
       run: python aws_instance_monitor/aws_instance_monitor.py
