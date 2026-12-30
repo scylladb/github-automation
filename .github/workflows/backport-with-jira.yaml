@@ -79,6 +79,21 @@ on:
         required: false
         type: string
         default: ''
+      signing_user:
+        description: >-
+          GitHub login that owns the signing_key secret. With signing_key set, the backport
+          commits are committed as this user (the authors are kept), so GitHub shows them as verified.
+        required: false
+        type: string
+        default: ''
+      signing_email:
+        description: >-
+          Committer email of the signed commits: a verified email of the signing_user account.
+          Defaults to its <id>+<login>@users.noreply.github.com address, which
+          validate_pr_author_email.yml rejects: set an @scylladb.com address in repos that run it.
+        required: false
+        type: string
+        default: ''
     secrets:
       gh_token:
         description: 'GitHub token with repo access (used when the GitHub App secrets are not set)'
@@ -88,6 +103,9 @@ on:
         required: false
       app_private_key:
         description: 'Private key of the GitHub App that runs the backports'
+        required: false
+      signing_key:
+        description: 'SSH private key (no passphrase) that signs the backport commits, for repositories that require signed commits. Its public key must be a signing key of the signing_user account'
         required: false
       jira_auth:
         description: 'Jira authentication (user:token format). Required for every event_type except closed'
@@ -313,6 +331,9 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app_token.outputs.token || secrets.gh_token }}
           APP_SLUG: ${{ steps.app_token.outputs.app-slug }}
+          SIGNING_KEY: ${{ secrets.signing_key }}
+          SIGNING_USER: ${{ inputs.signing_user }}
+          SIGNING_EMAIL: ${{ inputs.signing_email }}
         run: |
           if [[ -n "$APP_SLUG" ]]; then
             # Commit as the GitHub App bot, and let later steps know its login
@@ -325,6 +346,35 @@ jobs:
           else
             git config --global user.name "scylladbbot"
             git config --global user.email "scylladbbot@scylladb.com"
+          fi
+          if [[ -n "$SIGNING_KEY" ]]; then
+            # Sign every commit, for repositories that require signed commits. GitHub
+            # verifies a signature against the committer, and a GitHub App can't own a
+            # signing key, so commit as the user that owns the key. Authors are kept.
+            if [[ -z "$SIGNING_USER" ]]; then
+              echo "::error::signing_key is set without signing_user."
+              exit 1
+            fi
+            signer_email="$SIGNING_EMAIL"
+            if [[ -z "$signer_email" ]]; then
+              signer_id=$(gh api "/users/${SIGNING_USER}" --jq .id)
+              signer_email="${signer_id}+${SIGNING_USER}@users.noreply.github.com"
+            fi
+            git config --global user.name "${SIGNING_USER}"
+            git config --global user.email "${signer_email}"
+            (umask 077 && printf '%s\n' "$SIGNING_KEY" > "${RUNNER_TEMP}/backport_signing_key")
+            # Fail here: a commit that can't be signed later looks like a cherry-pick conflict.
+            # The public key file is for a PEM format key, which can't sign without one
+            if ! ssh-keygen -y -P '' -f "${RUNNER_TEMP}/backport_signing_key" > "${RUNNER_TEMP}/backport_signing_key.pub"; then
+              echo "::error::signing_key is not an SSH private key without a passphrase."
+              exit 1
+            fi
+            git config --global gpg.format ssh
+            git config --global user.signingkey "${RUNNER_TEMP}/backport_signing_key"
+            git config --global commit.gpgsign true
+          elif [[ -n "${SIGNING_USER}${SIGNING_EMAIL}" ]]; then
+            echo "::error::signing_user or signing_email is set without signing_key."
+            exit 1
           fi
           git config --global merge.conflictstyle diff3
           
@@ -585,6 +635,9 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app_token.outputs.token || secrets.gh_token }}
           APP_SLUG: ${{ steps.app_token.outputs.app-slug }}
+          SIGNING_KEY: ${{ secrets.signing_key }}
+          SIGNING_USER: ${{ inputs.signing_user }}
+          SIGNING_EMAIL: ${{ inputs.signing_email }}
         run: |
           if [[ -n "$APP_SLUG" ]]; then
             # Commit as the GitHub App bot, and let later steps know its login
@@ -597,6 +650,35 @@ jobs:
           else
             git config --global user.name "scylladbbot"
             git config --global user.email "scylladbbot@scylladb.com"
+          fi
+          if [[ -n "$SIGNING_KEY" ]]; then
+            # Sign every commit, for repositories that require signed commits. GitHub
+            # verifies a signature against the committer, and a GitHub App can't own a
+            # signing key, so commit as the user that owns the key. Authors are kept.
+            if [[ -z "$SIGNING_USER" ]]; then
+              echo "::error::signing_key is set without signing_user."
+              exit 1
+            fi
+            signer_email="$SIGNING_EMAIL"
+            if [[ -z "$signer_email" ]]; then
+              signer_id=$(gh api "/users/${SIGNING_USER}" --jq .id)
+              signer_email="${signer_id}+${SIGNING_USER}@users.noreply.github.com"
+            fi
+            git config --global user.name "${SIGNING_USER}"
+            git config --global user.email "${signer_email}"
+            (umask 077 && printf '%s\n' "$SIGNING_KEY" > "${RUNNER_TEMP}/backport_signing_key")
+            # Fail here: a commit that can't be signed later looks like a cherry-pick conflict.
+            # The public key file is for a PEM format key, which can't sign without one
+            if ! ssh-keygen -y -P '' -f "${RUNNER_TEMP}/backport_signing_key" > "${RUNNER_TEMP}/backport_signing_key.pub"; then
+              echo "::error::signing_key is not an SSH private key without a passphrase."
+              exit 1
+            fi
+            git config --global gpg.format ssh
+            git config --global user.signingkey "${RUNNER_TEMP}/backport_signing_key"
+            git config --global commit.gpgsign true
+          elif [[ -n "${SIGNING_USER}${SIGNING_EMAIL}" ]]; then
+            echo "::error::signing_user or signing_email is set without signing_key."
+            exit 1
           fi
 
       - name: Resolve conflicts on draft backport PRs using OpenCode AI
@@ -760,6 +842,9 @@ jobs:
             git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
             git remote set-url fork "https://x-access-token:${GH_TOKEN}@github.com/${FORK_OWNER}/${HEAD_REPO}.git"
 
+            # The container can write to .git: keep the config to put it back afterwards
+            cp .git/config "${RUNNER_TEMP}/resolver_git_config"
+
             # Run opencode resolve-conflicts via Docker
             RESOLVE_STATUS=0
             podman run --pull=always --rm \
@@ -778,11 +863,40 @@ jobs:
             # different UID, causing "Permission denied" on subsequent git operations.
             sudo chown -R "$(id -u):$(id -g)" "${{ github.workspace }}/repo"
 
+            # Git runs here with the token and the signing key: drop any config
+            # and hooks the container left in .git, so they can't run code. The same
+            # goes for a nested repository (submodules are not checked out here):
+            # git reads its config when it looks for changes in a submodule. Empty its
+            # directory, as in a fresh checkout, so the next run can check it out again.
+            # find fails, and the step with it, on a directory it can't read
+            rm -rf .git/config .git/hooks .git/commondir .git/modules
+            find . -path ./.git -prune -o -name .git -prune -print0 > "${RUNNER_TEMP}/resolver_nested_repos"
+            while IFS= read -r -d '' nested; do
+              rm -rf "${nested%/.git}"
+              mkdir -p "${nested%/.git}"
+            done < "${RUNNER_TEMP}/resolver_nested_repos"
+            cp "${RUNNER_TEMP}/resolver_git_config" .git/config
+
             # Post-resolution validation: ensure no conflict markers remain in tracked files
             if [ $RESOLVE_STATUS -eq 0 ]; then
               REMAINING_MARKERS=$(git grep -l '<<<<<<< ' -- ':(exclude).git' 2>/dev/null || true)
               if [ -n "$REMAINING_MARKERS" ]; then
                 echo "::error::AI reported success but conflict markers remain in: ${REMAINING_MARKERS}"
+                RESOLVE_STATUS=1
+              fi
+            fi
+
+            # The container committed without the signing key: re-create the
+            # branch's commits here, so they are signed (authors are kept).
+            # Fetch the base first: if the container rebased onto a newer base without
+            # updating origin/<base>, the base's own commits would be re-created too.
+            # Changes the container left uncommitted are kept out of the way.
+            if [ $RESOLVE_STATUS -eq 0 ] && [[ "$(git config --global commit.gpgsign || true)" == "true" ]]; then
+              if ! { git fetch origin "${BASE_BRANCH}" \
+                  && SIGN_BASE=$(git merge-base "origin/${BASE_BRANCH}" HEAD) \
+                  && git rebase --autostash --force-rebase "$SIGN_BASE"; }; then
+                echo "::error::Could not sign the commits of PR #${PR_NUMBER}"
+                git rebase --abort 2>/dev/null || true
                 RESOLVE_STATUS=1
               fi
             fi
