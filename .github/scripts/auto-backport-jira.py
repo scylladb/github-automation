@@ -63,6 +63,18 @@ FORK_OWNER = "scylladbbot"
 BOT_LOGINS = {FORK_OWNER} | ({os.environ["BACKPORT_BOT_LOGIN"]} if os.environ.get("BACKPORT_BOT_LOGIN") else set())
 
 
+# Git failures (clone, commit, push) that stopped a backport branch from being
+# created. They are collected here so the remaining versions are still processed,
+# and the script exits non-zero at the end instead of reporting a failed backport
+# as a success.
+git_failures: List[str] = []
+
+
+def record_git_failure(message: str):
+    logging.error(message)
+    git_failures.append(message)
+
+
 def backport_branch_repo(repo) -> Optional[str]:
     """Full name ('owner/repo') of the same-owner repo the branches of repo are pushed to, if one is set."""
     if BRANCH_REPO and repo.full_name == os.environ.get("GITHUB_REPOSITORY"):
@@ -2126,7 +2138,7 @@ def backport_submodule_commits(g, target_repo, branch: str, version: str, commit
                         repo_local.git.commit('--allow-empty', '--no-edit')
             repo_local.git.push(backport_push_url(target_repo), new_branch_name, force=True)
         except GitCommandError as e:
-            logging.warning(f"Failed to backport {source_name} commits to {target_repo.full_name} {branch}: {e}")
+            record_git_failure(f"Failed to backport {source_name} commits to {target_repo.full_name} {branch}: {e}")
             return None
 
     if len(commits) == 1:
@@ -2186,7 +2198,7 @@ def create_submodule_bump_pr(repo, pr, version: str, branch: str, gitlinks: List
             repo_local.git.commit('-m', message, '--no-verify')
             repo_local.git.push(fork_repo, new_branch_name, force=True)
         except GitCommandError as e:
-            logging.warning(f"Failed to create submodule update on {branch}: {e}")
+            record_git_failure(f"Failed to create submodule update on {branch}: {e}")
             return None
     return create_pull_request(repo, new_branch_name, branch, pr, f'[Backport {version}] {extract_original_title(pr.title)}',
                                [], pr_body=pr_body, draft_reason=draft_reason, backport_version=version, **pr_kwargs)
@@ -2383,7 +2395,7 @@ def backport(repo, pr, version, commits, backport_base_branch, pr_body=None, jir
                                 backport_version=version)
             return backport_pr
         except GitCommandError as e:
-            logging.warning(f"GitCommandError: {e}")
+            record_git_failure(f"Failed to create backport branch {new_branch_name} for PR #{pr.number}: {e}")
             return None
 
 
@@ -3347,3 +3359,6 @@ def main():
 
 if __name__ == "__main__":
     main()
+    if git_failures:
+        logging.error(f"{len(git_failures)} backport(s) failed on a git error, see the errors above")
+        sys.exit(1)
