@@ -468,9 +468,12 @@ jobs:
 
       - name: Check for conflicted backport PRs
         id: check_conflicts
+        # !cancelled(): run after a failed backport step too, so a version that did
+        # get a conflicted draft PR still reaches the resolver
         if: >-
-          inputs.event_type == 'push'
-          || (inputs.event_type == 'labeled' && steps.pr.outputs.label_name == 'conflicts')
+          !cancelled()
+          && (inputs.event_type == 'push'
+              || (inputs.event_type == 'labeled' && steps.pr.outputs.label_name == 'conflicts'))
         env:
           GH_TOKEN: ${{ steps.app_token.outputs.token || secrets.gh_token }}
         run: |
@@ -500,6 +503,7 @@ jobs:
 
       - name: Determine if a backport was actually performed
         id: set_backport_performed
+        if: ${{ !cancelled() }}
         env:
           EVENT_TYPE: ${{ inputs.event_type }}
           HAS_CONFLICTS: ${{ steps.check_conflicts.outputs.has_conflicts }}

@@ -463,10 +463,10 @@ class TestBackportWithJiraParallelMode:
 
 
 class TestBackportGitCommandErrorOnPush:
-    """Test the outer GitCommandError in backport() (lines 1293-1295)."""
+    """Test the outer GitCommandError in backport()."""
 
     def test_git_push_error_returns_none(self, bp_module, make_pr, make_repo, make_commit):
-        """When git push raises GitCommandError, backport() should return None."""
+        """When git push raises GitCommandError, backport() returns None and records the failure."""
         from git import GitCommandError
         repo = make_repo()
         pr = make_pr(number=10, title="Fix bug")
@@ -484,9 +484,14 @@ class TestBackportGitCommandErrorOnPush:
             mock_tmp.return_value.__enter__ = MagicMock(return_value="/tmp/test")
             mock_tmp.return_value.__exit__ = MagicMock(return_value=False)
 
+            bp_module.git_failures.clear()
             result = bp_module.backport(repo, pr, "2025.4", ["abc123"], "branch-2025.4")
             assert result is None
             mock_create.assert_not_called()
+            # The failure is recorded, so the script exits non-zero at the end
+            assert len(bp_module.git_failures) == 1
+            assert "backport/10/to-2025.4" in bp_module.git_failures[0]
+            bp_module.git_failures.clear()
 
 
 class TestBackportWithJiraSubIssueFailure:
